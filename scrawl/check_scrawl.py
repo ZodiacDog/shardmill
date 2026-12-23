@@ -45,12 +45,19 @@ PROGRAMS: dict[str, dict[str, Any]] = {
         "expected": lambda i: list(policy.curriculum_gate(*i)),
         "sample": [2, 0],
     },
+    "admission_v2_gate.scrawl": {
+        "registers": ["R1", "R2", "R3", "R4"],
+        "domain": list(itertools.product(range(2), range(2), range(2), range(3))),
+        "expected": lambda i: list(policy.admission_v2_gate(*i)),
+        "sample": [2, 1],
+    },
 }
 
 RUST_KEYS = {
     "curation_gate.scrawl": "curation_gate",
     "pack_policy.scrawl": "pack_policy",
     "curriculum_gate.scrawl": "curriculum_gate",
+    "admission_v2_gate.scrawl": "admission_v2_gate",
 }
 
 
@@ -156,11 +163,13 @@ GATE_OUTPUT_KEYS = {
     "curation_gate": ("decision", "tier"),
     "pack_policy": ("action", "flush_shard"),
     "curriculum_gate": ("sample_weight", "clip_mode"),
+    "admission_v2_gate": ("admission_action", "route"),
 }
 GATE_CLI_NAMES = {
     "curation_gate": "curation",
     "pack_policy": "pack",
     "curriculum_gate": "curriculum",
+    "admission_v2_gate": "admission_v2",
 }
 
 

@@ -10,12 +10,14 @@ pub mod decontam;
 pub mod dedup;
 pub mod mixing;
 pub mod ffi;
+pub mod flux_shards;
 pub mod json;
 pub mod packing;
 pub mod policy;
 pub mod readers;
 pub mod streaming;
 pub mod tokenizer;
+pub mod training;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

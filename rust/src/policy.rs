@@ -186,6 +186,34 @@ pub fn curriculum_gate(loss_b: i32, grad_b: i32, in_warmup: i32, online_filter: 
     (WEIGHT_NORMAL, clip_mode)
 }
 
+
+pub const ADMIT_DROP: i32 = 0;
+pub const ADMIT_KEEP_NORMAL: i32 = 1;
+pub const ADMIT_KEEP_PRIORITY: i32 = 2;
+
+pub const ROUTE_REJECT: i32 = 0;
+pub const ROUTE_TRAIN_MAIN: i32 = 1;
+pub const ROUTE_EVAL_QUARANTINE: i32 = 2;
+
+/// Return "(admission_action, route)" matching "scrawl/admission_v2_gate.scrawl".
+pub fn admission_v2_gate(
+    lang_match: i32,
+    is_contaminated: i32,
+    is_semantic_dup: i32,
+    base_tier: i32,
+) -> (i32, i32) {
+    if is_contaminated != 0 {
+        return (ADMIT_DROP, ROUTE_EVAL_QUARANTINE);
+    }
+    if lang_match == 0 || is_semantic_dup != 0 || base_tier <= 0 {
+        return (ADMIT_DROP, ROUTE_REJECT);
+    }
+    if base_tier >= 2 {
+        return (ADMIT_KEEP_PRIORITY, ROUTE_TRAIN_MAIN);
+    }
+    (ADMIT_KEEP_NORMAL, ROUTE_TRAIN_MAIN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

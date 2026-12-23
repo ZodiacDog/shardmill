@@ -55,6 +55,19 @@ pub extern "C" fn shardmill_curriculum_gate(
     pack_pair(w, c)
 }
 
+
+/// Admission v2 gate. Returns "admission_action | (route << 8)".
+#[no_mangle]
+pub extern "C" fn shardmill_admission_v2_gate(
+    lang_match: i32,
+    is_contaminated: i32,
+    is_semantic_dup: i32,
+    base_tier: i32,
+) -> i32 {
+    let (a, r) = policy::admission_v2_gate(lang_match, is_contaminated, is_semantic_dup, base_tier);
+    pack_pair(a, r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

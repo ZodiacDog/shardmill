@@ -171,3 +171,29 @@ def curriculum_gate(
     if loss_b == 2:
         return (WEIGHT_HIGH_SIGNAL, clip_mode)
     return (WEIGHT_NORMAL, clip_mode)
+
+
+# Admission v2 actions & routes
+ADMIT_DROP = 0
+ADMIT_KEEP_NORMAL = 1
+ADMIT_KEEP_PRIORITY = 2
+
+ROUTE_REJECT = 0
+ROUTE_TRAIN_MAIN = 1
+ROUTE_EVAL_QUARANTINE = 2
+
+
+def admission_v2_gate(
+    lang_match: int,
+    is_contaminated: int,
+    is_semantic_dup: int,
+    base_tier: int,
+) -> tuple[int, int]:
+    """Return (admission_action, route) matching scrawl/admission_v2_gate.scrawl."""
+    if is_contaminated:
+        return (ADMIT_DROP, ROUTE_EVAL_QUARANTINE)
+    if not lang_match or is_semantic_dup or base_tier <= 0:
+        return (ADMIT_DROP, ROUTE_REJECT)
+    if base_tier >= 2:
+        return (ADMIT_KEEP_PRIORITY, ROUTE_TRAIN_MAIN)
+    return (ADMIT_KEEP_NORMAL, ROUTE_TRAIN_MAIN)

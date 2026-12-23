@@ -1,0 +1,56 @@
+# ===================================================================
+# shardmill · admission_v2_gate.scrawl - language, decontam & semantic-dup admission gate · SCRAWL (ROSETTA v1.5.0)
+#
+# Inputs: R1 = lang_match (0:mismatch, 1:allowed)
+#         R2 = is_contaminated (0:clean, 1:eval_overlap)
+#         R3 = is_semantic_dup (0:unique, 1:semantic_dup)
+#         R4 = base_tier (0:REJECT, 1:STANDARD, 2:HIGH_SIGNAL)
+# Yields: R10 = admission_action (0=DROP, 1=KEEP_NORMAL, 2=KEEP_PRIORITY)
+#         R11 = route (0=REJECT, 1=TRAIN_MAIN, 2=EVAL_QUARANTINE)
+#
+# Author: Michael L. McKnight (ML) · ML Innovations Research Lab
+# Contact: ml.innovations.research.lab@gmail.com · Pheba, Mississippi
+# Contributor: Korg (AI assistant, Grok Bot) · MIT License
+# ===================================================================
+
+# @policy inputs=R1,R2,R3,R4 output=R10,R11
+
+# @inputs-begin
+R9 = state.compare_and_swap(R1, expected=0, new=1)
+R9 = state.compare_and_swap(R4, expected=0, new=2)
+# @inputs-end
+
+if R2: goto quarantine else: goto check_lang
+check_lang:
+if R1: goto check_semdup else: goto reject
+check_semdup:
+if R3: goto reject else: goto check_tier
+
+check_tier:
+state.store(addr=20, R4)
+if R20: goto tier_ge1 else: goto reject
+tier_ge1:
+loop R20: goto keep_priority
+R9 = state.compare_and_swap(R10, expected=0, new=1)
+R9 = state.compare_and_swap(R11, expected=0, new=1)
+yield R10
+yield R11
+halt
+
+keep_priority:
+R9 = state.compare_and_swap(R10, expected=0, new=2)
+R9 = state.compare_and_swap(R11, expected=0, new=1)
+yield R10
+yield R11
+halt
+
+quarantine:
+R9 = state.compare_and_swap(R11, expected=0, new=2)
+yield R10
+yield R11
+halt
+
+reject:
+yield R10
+yield R11
+halt
