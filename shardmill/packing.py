@@ -1,19 +1,53 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
 # Contributor: Korg (AI assistant, Grok Bot)
-"""Zero-waste sequence packing with strict cross-document attention boundary metadata."""
+"""Zero-waste sequence packing with 7 strategies, multithreaded packing, and strict boundary isolation."""
 
 from __future__ import annotations
 
 import hashlib
 import re
+from collections import deque
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Literal
 
 from . import policy
 
 _TOK_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
+
+PackingStrategy = Literal[
+    "best_fit_decreasing",
+    "bfd",
+    "optimized_best_fit_decreasing",
+    "obfd",
+    "first_fit_decreasing",
+    "ffd",
+    "greedy_fit",
+    "greedy",
+    "best_fit_online",
+    "bf",
+    "worst_fit",
+    "wf",
+    "spfhp",
+]
+
+_STRATEGY_ALIASES: dict[str, str] = {
+    "best_fit_decreasing": "best_fit_decreasing",
+    "bfd": "best_fit_decreasing",
+    "optimized_best_fit_decreasing": "obfd",
+    "obfd": "obfd",
+    "first_fit_decreasing": "ffd",
+    "ffd": "ffd",
+    "greedy_fit": "greedy_fit",
+    "greedy": "greedy_fit",
+    "best_fit_online": "bf",
+    "bf": "bf",
+    "worst_fit": "wf",
+    "wf": "wf",
+    "spfhp": "spfhp",
+}
 
 
 def simple_tokenize(text: str, vocab_size: int = 50_257, eos_token_id: int = 1) -> list[int]:
@@ -110,14 +144,193 @@ class _Bin:
     isolated: bool = False
 
 
+class _RemainingCapacityIndex:
+    """Segment tree over remaining bin capacities [0..seq_len] for O(log L) Best-Fit lookup."""
+
+    def __init__(self, seq_len: int) -> None:
+        size = 1
+        while size <= seq_len:
+            size <<= 1
+        self.size = size
+        self.seq_len = seq_len
+        self.tree = [0] * (2 * size)
+        self.buckets: list[deque[int]] = [deque() for _ in range(seq_len + 1)]
+
+    def _set_leaf(self, cap: int, non_empty: int) -> None:
+        idx = self.size + cap
+        if self.tree[idx] == non_empty:
+            return
+        self.tree[idx] = non_empty
+        idx >>= 1
+        while idx:
+            self.tree[idx] = self.tree[idx << 1] | self.tree[(idx << 1) | 1]
+            idx >>= 1
+
+    def push(self, cap: int, bin_idx: int) -> None:
+        if cap <= 0:
+            return
+        q = self.buckets[cap]
+        was_empty = not q
+        q.append(bin_idx)
+        if was_empty:
+            self._set_leaf(cap, 1)
+
+    def pop_min_ge(self, need: int) -> tuple[int, int] | None:
+        """Find smallest remaining capacity >= need with a non-empty bucket, pop its earliest bin."""
+        if need > self.seq_len or self.tree[1] == 0:
+            return None
+        # Walk down from root to find leftmost non-empty leaf >= need
+        cap = self._find_first_ge(1, 0, self.size - 1, need)
+        if cap is None:
+            return None
+        q = self.buckets[cap]
+        bin_idx = q.popleft()
+        if not q:
+            self._set_leaf(cap, 0)
+        return (cap, bin_idx)
+
+    def _find_first_ge(self, node: int, lo: int, hi: int, need: int) -> int | None:
+        if hi < need or self.tree[node] == 0:
+            return None
+        if lo == hi:
+            return lo if lo <= self.seq_len else None
+        mid = (lo + hi) >> 1
+        left = self._find_first_ge(node << 1, lo, mid, need)
+        if left is not None:
+            return left
+        return self._find_first_ge((node << 1) | 1, mid + 1, hi, need)
+
+
+def _pack_prepared_obfd(
+    prepared: list[tuple[int, list[int], int]],
+    seq_len: int,
+    *,
+    sort_decreasing: bool = True,
+) -> list[_Bin]:
+    items = (
+        sorted(prepared, key=lambda item: (-len(item[1]), item[0]))
+        if sort_decreasing
+        else list(prepared)
+    )
+    bins: list[_Bin] = []
+    index = _RemainingCapacityIndex(seq_len)
+    for doc_idx, seg, action in items:
+        seg_len = len(seg)
+        if action == policy.PACK_ISOLATE_BLOCK:
+            bins.append(_Bin(segments=[(doc_idx, seg)], used=seg_len, isolated=True))
+            continue
+        hit = index.pop_min_ge(seg_len)
+        if hit is not None:
+            old_rem, bin_idx = hit
+            bins[bin_idx].segments.append((doc_idx, seg))
+            bins[bin_idx].used += seg_len
+            new_rem = old_rem - seg_len
+            if new_rem > 0:
+                index.push(new_rem, bin_idx)
+        else:
+            bin_idx = len(bins)
+            bins.append(_Bin(segments=[(doc_idx, seg)], used=seg_len, isolated=False))
+            rem = seq_len - seg_len
+            if rem > 0:
+                index.push(rem, bin_idx)
+    return bins
+
+
+def _pack_prepared_spfhp(
+    prepared: list[tuple[int, list[int], int]],
+    seq_len: int,
+) -> list[_Bin]:
+    """Shortest-Pack-First Histogram Packing (O(N + L^2) deterministic histogram packer)."""
+    bins: list[_Bin] = []
+    by_len: list[list[tuple[int, list[int]]]] = [[] for _ in range(seq_len + 1)]
+    for doc_idx, seg, action in prepared:
+        if action == policy.PACK_ISOLATE_BLOCK:
+            bins.append(_Bin(segments=[(doc_idx, seg)], used=len(seg), isolated=True))
+        else:
+            by_len[len(seg)].append((doc_idx, seg))
+
+    # Open packs grouped by remaining capacity (FIFO for determinism)
+    open_by_rem: list[deque[int]] = [deque() for _ in range(seq_len + 1)]
+    # Process lengths from largest to smallest; match into shortest-fit open pack
+    for length in range(seq_len, 0, -1):
+        bucket = by_len[length]
+        if not bucket:
+            continue
+        for doc_idx, seg in bucket:
+            # Find smallest remaining capacity >= length (tightest fit)
+            placed = False
+            for rem in range(length, seq_len + 1):
+                if open_by_rem[rem]:
+                    bidx = open_by_rem[rem].popleft()
+                    bins[bidx].segments.append((doc_idx, seg))
+                    bins[bidx].used += length
+                    new_rem = rem - length
+                    if new_rem > 0:
+                        open_by_rem[new_rem].append(bidx)
+                    placed = True
+                    break
+            if not placed:
+                bidx = len(bins)
+                bins.append(_Bin(segments=[(doc_idx, seg)], used=length, isolated=False))
+                new_rem = seq_len - length
+                if new_rem > 0:
+                    open_by_rem[new_rem].append(bidx)
+    return bins
+
+
+def _pack_prepared_linear(
+    prepared: list[tuple[int, list[int], int]],
+    seq_len: int,
+    resolved: str,
+) -> list[_Bin]:
+    items = list(prepared)
+    if resolved in ("best_fit_decreasing", "ffd"):
+        items.sort(key=lambda item: (-len(item[1]), item[0]))
+
+    bins: list[_Bin] = []
+    for doc_idx, seg, action in items:
+        seg_len = len(seg)
+        if action == policy.PACK_ISOLATE_BLOCK:
+            bins.append(_Bin(segments=[(doc_idx, seg)], used=seg_len, isolated=True))
+            continue
+
+        best_idx = -1
+        best_rem = -1 if resolved == "wf" else (seq_len + 1)
+        for i, b in enumerate(bins):
+            if b.isolated:
+                continue
+            rem = seq_len - b.used
+            if rem >= seg_len:
+                if resolved in ("greedy_fit", "ffd"):
+                    best_idx = i
+                    break
+                after = rem - seg_len
+                if resolved == "wf":
+                    if after > best_rem:
+                        best_rem = after
+                        best_idx = i
+                elif after < best_rem:
+                    best_rem = after
+                    best_idx = i
+                    if after == 0:
+                        break
+        if best_idx >= 0:
+            bins[best_idx].segments.append((doc_idx, seg))
+            bins[best_idx].used += seg_len
+        else:
+            bins.append(_Bin(segments=[(doc_idx, seg)], used=seg_len, isolated=False))
+    return bins
+
+
 def _finalize_bins(
     bins: list[_Bin],
     seq_len: int,
     pad_token_id: int,
     mask_first_token_per_doc: bool,
+    start_block_id: int = 0,
 ) -> list[PackedBlock]:
     blocks: list[PackedBlock] = []
-    for block_id, b in enumerate(bins):
+    for offset_id, b in enumerate(bins):
         tokens: list[int] = []
         doc_ids: list[int] = []
         loss_mask: list[int] = []
@@ -146,7 +359,7 @@ def _finalize_bins(
 
         blocks.append(
             PackedBlock(
-                block_id=block_id,
+                block_id=start_block_id + offset_id,
                 seq_len=seq_len,
                 tokens=tokens,
                 doc_ids=doc_ids,
@@ -159,22 +372,46 @@ def _finalize_bins(
     return blocks
 
 
+def _pack_prepared_chunk(
+    prepared: list[tuple[int, list[int], int]],
+    seq_len: int,
+    resolved: str,
+) -> list[_Bin]:
+    if resolved == "obfd":
+        return _pack_prepared_obfd(prepared, seq_len, sort_decreasing=True)
+    if resolved == "bf":
+        return _pack_prepared_obfd(prepared, seq_len, sort_decreasing=False)
+    if resolved == "spfhp":
+        return _pack_prepared_spfhp(prepared, seq_len)
+    return _pack_prepared_linear(prepared, seq_len, resolved)
+
+
 def pack_sequences(
     sequences: Sequence[Sequence[int]],
     *,
     seq_len: int = 2048,
-    strategy: Literal["best_fit_decreasing", "greedy_fit"] = "best_fit_decreasing",
+    strategy: PackingStrategy = "best_fit_decreasing",
     pad_token_id: int = 0,
     min_tokens: int = 4,
     boundary_mode: bool = False,
     mask_first_token_per_doc: bool = False,
+    workers: int = 1,
+    chunk_size: int = 4096,
 ) -> PackingResult:
     """Pack token sequences into fixed seq_len blocks with zero cross-doc leakage.
 
-    Uses SCRAWL-parity pack_policy for skip / split / isolate / BFD decisions.
+    Strategies: best_fit_decreasing (bfd), optimized_best_fit_decreasing (obfd),
+    first_fit_decreasing (ffd), greedy_fit (greedy), best_fit_online (bf),
+    worst_fit (wf), and spfhp (Shortest-Pack-First Histogram Packing).
+    Uses SCRAWL-parity pack_policy for skip / split / isolate / pack decisions.
     """
     if seq_len <= 0:
         raise ValueError("seq_len must be > 0")
+    if workers <= 0:
+        raise ValueError("workers must be >= 1")
+    resolved = _STRATEGY_ALIASES.get(strategy)
+    if resolved is None:
+        raise ValueError(f"Unknown packing strategy: {strategy!r}")
 
     docs_skipped = 0
     docs_split = 0
@@ -204,37 +441,13 @@ def pack_sequences(
         else:
             prepared.append((doc_idx, toks, action))
 
-    if strategy == "best_fit_decreasing":
-        prepared.sort(key=lambda item: (-len(item[1]), item[0]))
-
-    bins: list[_Bin] = []
-    for doc_idx, seg, action in prepared:
-        seg_len = len(seg)
-        if action == policy.PACK_ISOLATE_BLOCK:
-            bins.append(_Bin(segments=[(doc_idx, seg)], used=seg_len, isolated=True))
-            continue
-
-        best_idx = -1
-        best_rem = seq_len + 1
-        for i, b in enumerate(bins):
-            if b.isolated:
-                continue
-            rem = seq_len - b.used
-            if rem >= seg_len:
-                if strategy == "greedy_fit":
-                    best_idx = i
-                    break
-                after = rem - seg_len
-                if after < best_rem:
-                    best_rem = after
-                    best_idx = i
-                    if after == 0:
-                        break
-        if best_idx >= 0:
-            bins[best_idx].segments.append((doc_idx, seg))
-            bins[best_idx].used += seg_len
-        else:
-            bins.append(_Bin(segments=[(doc_idx, seg)], used=seg_len, isolated=False))
+    if workers > 1 and len(prepared) > chunk_size:
+        chunks = [prepared[i : i + chunk_size] for i in range(0, len(prepared), chunk_size)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            chunk_bins = list(pool.map(lambda c: _pack_prepared_chunk(c, seq_len, resolved), chunks))
+        bins: list[_Bin] = [b for group in chunk_bins for b in group]
+    else:
+        bins = _pack_prepared_chunk(prepared, seq_len, resolved)
 
     blocks = _finalize_bins(bins, seq_len, pad_token_id, mask_first_token_per_doc)
     total_tokens = sum(b.real_tokens for b in blocks)

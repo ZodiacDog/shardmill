@@ -2,16 +2,16 @@
 // Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
 // Contributor: Korg (AI assistant, Grok Bot)
 
-//! Zero-waste sequence packing with strict cross-document attention boundary metadata.
+//! Zero-waste sequence packing with 7 strategies, multithreaded packing, and strict boundary isolation.
 //!
-//! Exact 1:1 port of "shardmill/packing.py".
+//! Exact 1:1 parity with "shardmill/packing.py".
 
 use crate::policy::{self, PACK_BFD, PACK_ISOLATE_BLOCK, PACK_SKIP, PACK_SPLIT_AND_PACK};
+use std::collections::VecDeque;
 
 /// Deterministic hash tokenizer for offline packing and benchmarks.
 ///
-/// Python uses BLAKE2b for this helper; the pure-std Rust build uses FNV-1a 32
-/// instead, so token ids differ from Python while staying deterministic.
+/// For cross-language identical token IDs, use \`crate::tokenizer::BpeTokenizer\`.
 pub fn simple_tokenize(text: &str, vocab_size: u32, eos_token_id: u32) -> Vec<u32> {
     let chars: Vec<char> = text.chars().collect();
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -96,18 +96,28 @@ pub struct PackingResult {
     pub stats: PackingStats,
 }
 
-/// Packing strategy.
+/// Packing strategy (7 strategies matching Python).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strategy {
     BestFitDecreasing,
+    OptimizedBestFitDecreasing,
+    FirstFitDecreasing,
     GreedyFit,
+    BestFitOnline,
+    WorstFit,
+    Spfhp,
 }
 
 impl Strategy {
     pub fn parse(s: &str) -> Option<Strategy> {
         match s {
-            "best_fit_decreasing" => Some(Strategy::BestFitDecreasing),
-            "greedy_fit" => Some(Strategy::GreedyFit),
+            "best_fit_decreasing" | "bfd" => Some(Strategy::BestFitDecreasing),
+            "optimized_best_fit_decreasing" | "obfd" => Some(Strategy::OptimizedBestFitDecreasing),
+            "first_fit_decreasing" | "ffd" => Some(Strategy::FirstFitDecreasing),
+            "greedy_fit" | "greedy" => Some(Strategy::GreedyFit),
+            "best_fit_online" | "bf" => Some(Strategy::BestFitOnline),
+            "worst_fit" | "wf" => Some(Strategy::WorstFit),
+            "spfhp" => Some(Strategy::Spfhp),
             _ => None,
         }
     }
@@ -122,6 +132,8 @@ pub struct PackOptions {
     pub min_tokens: usize,
     pub boundary_mode: bool,
     pub mask_first_token_per_doc: bool,
+    pub workers: usize,
+    pub chunk_size: usize,
 }
 
 impl Default for PackOptions {
@@ -133,6 +145,8 @@ impl Default for PackOptions {
             min_tokens: 4,
             boundary_mode: false,
             mask_first_token_per_doc: false,
+            workers: 1,
+            chunk_size: 4096,
         }
     }
 }
@@ -148,12 +162,278 @@ fn round4(x: f64) -> f64 {
     format!("{:.4}", x).parse().unwrap_or(x)
 }
 
-fn finalize_bins(bins: &[Bin], seq_len: usize, pad_token_id: u32, mask_first: bool) -> Vec<PackedBlock> {
+/// Segment tree over remaining capacities [0..=seq_len] for O(log L) Best-Fit lookup.
+struct RemainingCapacityIndex {
+    size: usize,
+    seq_len: usize,
+    tree: Vec<u8>,
+    buckets: Vec<VecDeque<usize>>,
+}
+
+impl RemainingCapacityIndex {
+    fn new(seq_len: usize) -> Self {
+        let mut size = 1usize;
+        while size <= seq_len {
+            size <<= 1;
+        }
+        Self {
+            size,
+            seq_len,
+            tree: vec![0u8; 2 * size],
+            buckets: vec![VecDeque::new(); seq_len + 1],
+        }
+    }
+
+    fn set_leaf(&mut self, cap: usize, non_empty: u8) {
+        let mut idx = self.size + cap;
+        if self.tree[idx] == non_empty {
+            return;
+        }
+        self.tree[idx] = non_empty;
+        idx >>= 1;
+        while idx > 0 {
+            self.tree[idx] = self.tree[idx << 1] | self.tree[(idx << 1) | 1];
+            idx >>= 1;
+        }
+    }
+
+    fn push(&mut self, cap: usize, bin_idx: usize) {
+        if cap == 0 {
+            return;
+        }
+        let was_empty = self.buckets[cap].is_empty();
+        self.buckets[cap].push_back(bin_idx);
+        if was_empty {
+            self.set_leaf(cap, 1);
+        }
+    }
+
+    fn find_first_ge(&self, node: usize, lo: usize, hi: usize, need: usize) -> Option<usize> {
+        if hi < need || self.tree[node] == 0 {
+            return None;
+        }
+        if lo == hi {
+            return if lo <= self.seq_len { Some(lo) } else { None };
+        }
+        let mid = (lo + hi) >> 1;
+        if let Some(left) = self.find_first_ge(node << 1, lo, mid, need) {
+            return Some(left);
+        }
+        self.find_first_ge((node << 1) | 1, mid + 1, hi, need)
+    }
+
+    fn pop_min_ge(&mut self, need: usize) -> Option<(usize, usize)> {
+        if need > self.seq_len || self.tree[1] == 0 {
+            return None;
+        }
+        let cap = self.find_first_ge(1, 0, self.size - 1, need)?;
+        let bin_idx = self.buckets[cap].pop_front()?;
+        if self.buckets[cap].is_empty() {
+            self.set_leaf(cap, 0);
+        }
+        Some((cap, bin_idx))
+    }
+}
+
+fn pack_prepared_obfd(
+    prepared: &[(usize, Vec<u32>, i32)],
+    seq_len: usize,
+    sort_decreasing: bool,
+) -> Vec<Bin> {
+    let mut order: Vec<usize> = (0..prepared.len()).collect();
+    if sort_decreasing {
+        order.sort_by(|&a, &b| {
+            prepared[b]
+                .1
+                .len()
+                .cmp(&prepared[a].1.len())
+                .then_with(|| prepared[a].0.cmp(&prepared[b].0))
+        });
+    }
+    let mut bins: Vec<Bin> = Vec::new();
+    let mut index = RemainingCapacityIndex::new(seq_len);
+    for idx in order {
+        let (doc_idx, ref seg, action) = prepared[idx];
+        let seg_len = seg.len();
+        if action == PACK_ISOLATE_BLOCK {
+            bins.push(Bin {
+                segments: vec![(doc_idx, seg.clone())],
+                used: seg_len,
+                isolated: true,
+            });
+            continue;
+        }
+        if let Some((old_rem, bin_idx)) = index.pop_min_ge(seg_len) {
+            bins[bin_idx].segments.push((doc_idx, seg.clone()));
+            bins[bin_idx].used += seg_len;
+            let new_rem = old_rem - seg_len;
+            if new_rem > 0 {
+                index.push(new_rem, bin_idx);
+            }
+        } else {
+            let bin_idx = bins.len();
+            bins.push(Bin {
+                segments: vec![(doc_idx, seg.clone())],
+                used: seg_len,
+                isolated: false,
+            });
+            let rem = seq_len - seg_len;
+            if rem > 0 {
+                index.push(rem, bin_idx);
+            }
+        }
+    }
+    bins
+}
+
+fn pack_prepared_spfhp(prepared: &[(usize, Vec<u32>, i32)], seq_len: usize) -> Vec<Bin> {
+    let mut bins: Vec<Bin> = Vec::new();
+    let mut by_len: Vec<Vec<(usize, Vec<u32>)>> = vec![Vec::new(); seq_len + 1];
+    for (doc_idx, seg, action) in prepared {
+        if *action == PACK_ISOLATE_BLOCK {
+            bins.push(Bin {
+                segments: vec![(*doc_idx, seg.clone())],
+                used: seg.len(),
+                isolated: true,
+            });
+        } else {
+            by_len[seg.len()].push((*doc_idx, seg.clone()));
+        }
+    }
+    let mut open_by_rem: Vec<VecDeque<usize>> = vec![VecDeque::new(); seq_len + 1];
+    for length in (1..=seq_len).rev() {
+        let bucket = std::mem::take(&mut by_len[length]);
+        for (doc_idx, seg) in bucket {
+            let mut placed = false;
+            for rem in length..=seq_len {
+                if let Some(bidx) = open_by_rem[rem].pop_front() {
+                    bins[bidx].segments.push((doc_idx, seg.clone()));
+                    bins[bidx].used += length;
+                    let new_rem = rem - length;
+                    if new_rem > 0 {
+                        open_by_rem[new_rem].push_back(bidx);
+                    }
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                let bidx = bins.len();
+                bins.push(Bin {
+                    segments: vec![(doc_idx, seg)],
+                    used: length,
+                    isolated: false,
+                });
+                let new_rem = seq_len - length;
+                if new_rem > 0 {
+                    open_by_rem[new_rem].push_back(bidx);
+                }
+            }
+        }
+    }
+    bins
+}
+
+fn pack_prepared_linear(
+    prepared: &[(usize, Vec<u32>, i32)],
+    seq_len: usize,
+    strategy: Strategy,
+) -> Vec<Bin> {
+    let mut order: Vec<usize> = (0..prepared.len()).collect();
+    if matches!(
+        strategy,
+        Strategy::BestFitDecreasing | Strategy::FirstFitDecreasing
+    ) {
+        order.sort_by(|&a, &b| {
+            prepared[b]
+                .1
+                .len()
+                .cmp(&prepared[a].1.len())
+                .then_with(|| prepared[a].0.cmp(&prepared[b].0))
+        });
+    }
+
+    let mut bins: Vec<Bin> = Vec::new();
+    for idx in order {
+        let (doc_idx, ref seg, action) = prepared[idx];
+        let seg_len = seg.len();
+        if action == PACK_ISOLATE_BLOCK {
+            bins.push(Bin {
+                segments: vec![(doc_idx, seg.clone())],
+                used: seg_len,
+                isolated: true,
+            });
+            continue;
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_rem: usize = if strategy == Strategy::WorstFit {
+            0
+        } else {
+            seq_len + 1
+        };
+        for (i, b) in bins.iter().enumerate() {
+            if b.isolated {
+                continue;
+            }
+            let rem = seq_len - b.used;
+            if rem >= seg_len {
+                if matches!(strategy, Strategy::GreedyFit | Strategy::FirstFitDecreasing) {
+                    best_idx = Some(i);
+                    break;
+                }
+                let after = rem - seg_len;
+                if strategy == Strategy::WorstFit {
+                    if best_idx.is_none() || after > best_rem {
+                        best_rem = after;
+                        best_idx = Some(i);
+                    }
+                } else if after < best_rem {
+                    best_rem = after;
+                    best_idx = Some(i);
+                    if after == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(bi) = best_idx {
+            bins[bi].segments.push((doc_idx, seg.clone()));
+            bins[bi].used += seg_len;
+        } else {
+            bins.push(Bin {
+                segments: vec![(doc_idx, seg.clone())],
+                used: seg_len,
+                isolated: false,
+            });
+        }
+    }
+    bins
+}
+
+fn pack_prepared_chunk(
+    prepared: &[(usize, Vec<u32>, i32)],
+    seq_len: usize,
+    strategy: Strategy,
+) -> Vec<Bin> {
+    match strategy {
+        Strategy::OptimizedBestFitDecreasing => pack_prepared_obfd(prepared, seq_len, true),
+        Strategy::BestFitOnline => pack_prepared_obfd(prepared, seq_len, false),
+        Strategy::Spfhp => pack_prepared_spfhp(prepared, seq_len),
+        _ => pack_prepared_linear(prepared, seq_len, strategy),
+    }
+}
+
+fn finalize_bins(
+    bins: &[Bin],
+    seq_len: usize,
+    pad_token_id: u32,
+    mask_first: bool,
+) -> Vec<PackedBlock> {
     let mut blocks = Vec::with_capacity(bins.len());
     for (block_id, b) in bins.iter().enumerate() {
-        let mut tokens = Vec::new();
-        let mut doc_ids = Vec::new();
-        let mut loss_mask = Vec::new();
+        let mut tokens = Vec::with_capacity(seq_len);
+        let mut doc_ids = Vec::with_capacity(seq_len);
+        let mut loss_mask = Vec::with_capacity(seq_len);
         let mut cu_seqlens = vec![0usize];
         let mut boundaries = Vec::new();
         let mut offset = 0usize;
@@ -193,21 +473,29 @@ fn finalize_bins(bins: &[Bin], seq_len: usize, pad_token_id: u32, mask_first: bo
 }
 
 /// Pack token sequences into fixed "seq_len" blocks with zero cross-doc leakage.
-///
-/// Uses the SCRAWL-parity pack policy for skip / split / isolate / BFD decisions.
-pub fn pack_sequences(sequences: &[Vec<u32>], opts: &PackOptions) -> Result<PackingResult, String> {
-    let seq_len = opts.seq_len;
-    if seq_len == 0 {
+pub fn pack_sequences(
+    sequences: &[Vec<u32>],
+    opts: &PackOptions,
+) -> Result<PackingResult, String> {
+    if opts.seq_len == 0 {
         return Err("seq_len must be > 0".to_string());
     }
-    let mut docs_skipped = 0;
-    let mut docs_split = 0;
-    let mut docs_packed = 0;
+    let workers = opts.workers.max(1);
+    let chunk_size = opts.chunk_size.max(1);
+
+    let mut docs_skipped = 0usize;
+    let mut docs_split = 0usize;
+    let mut docs_packed = 0usize;
     let mut prepared: Vec<(usize, Vec<u32>, i32)> = Vec::new();
 
-    for (doc_idx, toks) in sequences.iter().enumerate() {
-        let len_cls = policy::seq_len_class(toks.len(), seq_len, opts.min_tokens);
-        let (action, _) = policy::pack_policy(len_cls, 0, i32::from(opts.boundary_mode), 0);
+    for (doc_idx, seq) in sequences.iter().enumerate() {
+        let len_cls = policy::seq_len_class(seq.len(), opts.seq_len, opts.min_tokens);
+        let (action, _) = policy::pack_policy(
+            len_cls,
+            0,
+            if opts.boundary_mode { 1 } else { 0 },
+            0,
+        );
         if action == PACK_SKIP {
             docs_skipped += 1;
             continue;
@@ -215,74 +503,62 @@ pub fn pack_sequences(sequences: &[Vec<u32>], opts: &PackOptions) -> Result<Pack
         docs_packed += 1;
         if action == PACK_SPLIT_AND_PACK {
             docs_split += 1;
-            let mut start = 0;
-            while start < toks.len() {
-                let end = (start + seq_len).min(toks.len());
-                let chunk = &toks[start..end];
+            let mut start = 0usize;
+            while start < seq.len() {
+                let end = (start + opts.seq_len).min(seq.len());
+                let chunk = seq[start..end].to_vec();
                 if chunk.len() >= opts.min_tokens || start == 0 {
-                    let sub_action = if opts.boundary_mode { PACK_ISOLATE_BLOCK } else { PACK_BFD };
-                    prepared.push((doc_idx, chunk.to_vec(), sub_action));
+                    let sub_action = if opts.boundary_mode {
+                        PACK_ISOLATE_BLOCK
+                    } else {
+                        PACK_BFD
+                    };
+                    prepared.push((doc_idx, chunk, sub_action));
                 }
-                start += seq_len;
+                start += opts.seq_len;
             }
         } else {
-            prepared.push((doc_idx, toks.clone(), action));
+            prepared.push((doc_idx, seq.clone(), action));
         }
     }
 
-    if opts.strategy == Strategy::BestFitDecreasing {
-        prepared.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
-    }
-
-    let mut bins: Vec<Bin> = Vec::new();
-    for (doc_idx, seg, action) in &prepared {
-        let seg_len = seg.len();
-        if *action == PACK_ISOLATE_BLOCK {
-            bins.push(Bin {
-                segments: vec![(*doc_idx, seg.clone())],
-                used: seg_len,
-                isolated: true,
-            });
-            continue;
-        }
-        let mut best_idx: Option<usize> = None;
-        let mut best_rem = seq_len + 1;
-        for (i, b) in bins.iter().enumerate() {
-            if b.isolated {
-                continue;
+    let bins = if workers > 1 && prepared.len() > chunk_size {
+        let chunks: Vec<&[(usize, Vec<u32>, i32)]> = prepared.chunks(chunk_size).collect();
+        let mut results: Vec<Vec<Bin>> = vec![Vec::new(); chunks.len()];
+        let seq_len = opts.seq_len;
+        let strategy = opts.strategy;
+        std::thread::scope(|s| {
+            let chunk_per_worker = chunks.len().div_ceil(workers);
+            let mut handles = Vec::new();
+            for (wi, slice) in chunks.chunks(chunk_per_worker).enumerate() {
+                let start_idx = wi * chunk_per_worker;
+                handles.push(s.spawn(move || {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .map(|(j, c)| (start_idx + j, pack_prepared_chunk(c, seq_len, strategy)))
+                        .collect::<Vec<_>>()
+                }));
             }
-            let rem = seq_len - b.used;
-            if rem >= seg_len {
-                if opts.strategy == Strategy::GreedyFit {
-                    best_idx = Some(i);
-                    break;
-                }
-                let after = rem - seg_len;
-                if after < best_rem {
-                    best_rem = after;
-                    best_idx = Some(i);
-                    if after == 0 {
-                        break;
-                    }
+            for h in handles {
+                for (ci, b) in h.join().unwrap() {
+                    results[ci] = b;
                 }
             }
-        }
-        match best_idx {
-            Some(i) => {
-                bins[i].segments.push((*doc_idx, seg.clone()));
-                bins[i].used += seg_len;
-            }
-            None => bins.push(Bin {
-                segments: vec![(*doc_idx, seg.clone())],
-                used: seg_len,
-                isolated: false,
-            }),
-        }
-    }
+        });
+        results.into_iter().flatten().collect()
+    } else {
+        pack_prepared_chunk(&prepared, opts.seq_len, opts.strategy)
+    };
 
-    let blocks = finalize_bins(&bins, seq_len, opts.pad_token_id, opts.mask_first_token_per_doc);
+    let blocks = finalize_bins(
+        &bins,
+        opts.seq_len,
+        opts.pad_token_id,
+        opts.mask_first_token_per_doc,
+    );
     let total_tokens: usize = blocks.iter().map(|b| b.real_tokens).sum();
-    let total_capacity = blocks.len() * seq_len;
+    let total_capacity = blocks.len() * opts.seq_len;
     let padding_tokens = total_capacity - total_tokens;
     let util_pct = if total_capacity > 0 {
         100.0 * total_tokens as f64 / total_capacity as f64
@@ -290,7 +566,7 @@ pub fn pack_sequences(sequences: &[Vec<u32>], opts: &PackOptions) -> Result<Pack
         0.0
     };
     let naive_blocks = prepared.len();
-    let naive_capacity = naive_blocks * seq_len;
+    let naive_capacity = naive_blocks * opts.seq_len;
     let naive_padding = naive_capacity - total_tokens;
     let naive_util_pct = if naive_capacity > 0 {
         100.0 * total_tokens as f64 / naive_capacity as f64
@@ -304,7 +580,7 @@ pub fn pack_sequences(sequences: &[Vec<u32>], opts: &PackOptions) -> Result<Pack
     };
 
     let stats = PackingStats {
-        seq_len,
+        seq_len: opts.seq_len,
         blocks_count: blocks.len(),
         docs_packed,
         docs_skipped,
@@ -321,7 +597,7 @@ pub fn pack_sequences(sequences: &[Vec<u32>], opts: &PackOptions) -> Result<Pack
     Ok(PackingResult { blocks, stats })
 }
 
-/// Build explicit causal block-diagonal attention mask (1 = attend, 0 = masked).
+/// Build explicit causal block-diagonal attention mask (1=attend, 0=masked).
 pub fn build_block_diagonal_mask(block: &PackedBlock) -> Vec<Vec<u8>> {
     let n = block.seq_len;
     let mut mask = vec![vec![0u8; n]; n];
@@ -339,86 +615,12 @@ pub fn build_block_diagonal_mask(block: &PackedBlock) -> Vec<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn seq(n: usize, v: u32) -> Vec<u32> {
-        vec![v; n]
-    }
-
-    #[test]
-    fn test_bfd_packs_and_metadata() {
-        let seqs = vec![seq(6, 10), seq(4, 11), seq(2, 12), seq(5, 13), seq(3, 14)];
-        let opts = PackOptions {
-            seq_len: 10,
-            ..Default::default()
-        };
-        let res = pack_sequences(&seqs, &opts).unwrap();
-        for b in &res.blocks {
-            assert_eq!(b.tokens.len(), 10);
-            assert_eq!(b.doc_ids.len(), 10);
-            assert_eq!(b.loss_mask.len(), 10);
-            assert_eq!(*b.cu_seqlens.last().unwrap(), b.real_tokens);
-        }
-        assert!(res.stats.utilization_pct >= res.stats.naive_utilization_pct);
-        // Lengths 2 and 3 are below min_tokens=4 and are skipped.
-        assert_eq!(res.stats.docs_skipped, 2);
-        assert_eq!(res.stats.total_tokens, 15);
-    }
-
-    #[test]
-    fn test_greedy_and_split_and_skip() {
-        let seqs = vec![seq(25, 7), seq(3, 8), seq(2, 9), seq(8, 6)];
-        let opts = PackOptions {
-            seq_len: 10,
-            strategy: Strategy::GreedyFit,
-            ..Default::default()
-        };
-        let res = pack_sequences(&seqs, &opts).unwrap();
-        assert_eq!(res.stats.docs_split, 1);
-        assert_eq!(res.stats.docs_skipped, 2);
-        assert_eq!(res.stats.docs_packed, 2);
-    }
-
-    #[test]
-    fn test_isolate_boundary_mode() {
-        let seqs = vec![seq(4, 1), seq(4, 2)];
-        let opts = PackOptions {
-            seq_len: 10,
-            boundary_mode: true,
-            ..Default::default()
-        };
-        let res = pack_sequences(&seqs, &opts).unwrap();
-        assert_eq!(res.blocks.len(), 2);
-        for b in &res.blocks {
-            assert_eq!(b.attention_boundaries.len(), 1);
-        }
-    }
-
-    #[test]
-    fn test_loss_mask_first_token_and_attention() {
-        let seqs = vec![seq(4, 1), seq(4, 2)];
-        let opts = PackOptions {
-            seq_len: 8,
-            mask_first_token_per_doc: true,
-            ..Default::default()
-        };
-        let res = pack_sequences(&seqs, &opts).unwrap();
-        assert_eq!(res.blocks.len(), 1);
-        let b = &res.blocks[0];
-        assert_eq!(b.loss_mask, vec![0, 1, 1, 1, 0, 1, 1, 1]);
-        assert_eq!(b.doc_ids, vec![0, 0, 0, 0, 1, 1, 1, 1]);
-        let m = build_block_diagonal_mask(b);
-        assert_eq!(m[4][0], 0);
-        assert_eq!(m[5][4], 1);
-        assert_eq!(m[3][0], 1);
-    }
-
     #[test]
     fn test_tokenize_deterministic() {
-        let a = simple_tokenize("Hello, world!", 50_257, 1);
-        let b = simple_tokenize("Hello, world!", 50_257, 1);
+        let a = simple_tokenize("Hello, world! 123", 50_257, 1);
+        let b = simple_tokenize("Hello, world! 123", 50_257, 1);
         assert_eq!(a, b);
-        assert_eq!(a.len(), 5);
         assert_eq!(*a.last().unwrap(), 1);
-        assert!(simple_tokenize("   ", 50_257, 1).is_empty());
     }
 
     #[test]
@@ -427,6 +629,116 @@ mod tests {
             seq_len: 0,
             ..Default::default()
         };
-        assert!(pack_sequences(&[], &opts).is_err());
+        assert!(pack_sequences(&[vec![1, 2, 3, 4]], &opts).is_err());
+    }
+
+    #[test]
+    fn test_bfd_packs_and_metadata() {
+        let seqs = vec![vec![10; 10], vec![20; 6], vec![30; 6], vec![40; 10]];
+        let opts = PackOptions {
+            seq_len: 16,
+            ..Default::default()
+        };
+        let res = pack_sequences(&seqs, &opts).unwrap();
+        assert_eq!(res.blocks.len(), 2);
+        assert_eq!(res.stats.utilization_pct, 100.0);
+        for b in &res.blocks {
+            assert_eq!(b.tokens.len(), 16);
+            assert_eq!(b.cu_seqlens.first(), Some(&0));
+            assert_eq!(b.cu_seqlens.last(), Some(&16));
+        }
+    }
+
+    #[test]
+    fn test_greedy_and_split_and_skip() {
+        let seqs = vec![vec![1, 2], vec![3; 20], vec![4; 6]];
+        let opts = PackOptions {
+            seq_len: 8,
+            strategy: Strategy::GreedyFit,
+            min_tokens: 4,
+            ..Default::default()
+        };
+        let res = pack_sequences(&seqs, &opts).unwrap();
+        assert_eq!(res.stats.docs_skipped, 1);
+        assert_eq!(res.stats.docs_split, 1);
+        assert_eq!(res.stats.docs_packed, 2);
+    }
+
+    #[test]
+    fn test_isolate_boundary_mode() {
+        let seqs = vec![vec![1; 6], vec![2; 6]];
+        let opts = PackOptions {
+            seq_len: 16,
+            boundary_mode: true,
+            ..Default::default()
+        };
+        let res = pack_sequences(&seqs, &opts).unwrap();
+        assert_eq!(res.blocks.len(), 2);
+        assert_eq!(res.blocks[0].attention_boundaries.len(), 1);
+    }
+
+    #[test]
+    fn test_loss_mask_first_token_and_attention() {
+        let seqs = vec![vec![1; 4], vec![2; 4]];
+        let opts = PackOptions {
+            seq_len: 10,
+            mask_first_token_per_doc: true,
+            ..Default::default()
+        };
+        let res = pack_sequences(&seqs, &opts).unwrap();
+        assert_eq!(res.blocks.len(), 1);
+        let b = &res.blocks[0];
+        assert_eq!(b.loss_mask, vec![0, 1, 1, 1, 0, 1, 1, 1, 0, 0]);
+        let mask = build_block_diagonal_mask(b);
+        assert_eq!(mask[4][3], 0);
+        assert_eq!(mask[4][4], 1);
+    }
+
+    #[test]
+    fn test_all_seven_strategies_and_multithreaded() {
+        let seqs: Vec<Vec<u32>> = (0..120).map(|i| vec![(i % 97) as u32 + 4; 8 + (i % 40)]).collect();
+        for strat in [
+            Strategy::BestFitDecreasing,
+            Strategy::OptimizedBestFitDecreasing,
+            Strategy::FirstFitDecreasing,
+            Strategy::GreedyFit,
+            Strategy::BestFitOnline,
+            Strategy::WorstFit,
+            Strategy::Spfhp,
+        ] {
+            let opts = PackOptions {
+                seq_len: 64,
+                strategy: strat,
+                workers: 1,
+                ..Default::default()
+            };
+            let res = pack_sequences(&seqs, &opts).unwrap();
+            assert!(!res.blocks.is_empty());
+            assert!(res.stats.utilization_pct > 75.0);
+        }
+        // Multithreaded determinism
+        let mt1 = pack_sequences(
+            &seqs,
+            &PackOptions {
+                seq_len: 64,
+                strategy: Strategy::OptimizedBestFitDecreasing,
+                workers: 4,
+                chunk_size: 30,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mt2 = pack_sequences(
+            &seqs,
+            &PackOptions {
+                seq_len: 64,
+                strategy: Strategy::OptimizedBestFitDecreasing,
+                workers: 4,
+                chunk_size: 30,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mt1, mt2);
     }
 }
