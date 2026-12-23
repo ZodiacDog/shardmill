@@ -83,3 +83,34 @@ def test_streaming_deterministic_across_workers_and_resumable(tmp_path: Path) ->
     assert part2.records_processed == 45
     assert part2.blocks_written >= part1.blocks_written
     assert len(list(ShardReader(out_res).iter_blocks())) == part2.blocks_written
+
+
+def test_streaming_resume_restores_dedup_history(tmp_path: Path) -> None:
+    from shardmill.flux_shards import ShardReader
+    from shardmill.streaming import StreamingConfig, run_streaming_pipeline
+
+    first = [
+        f"Streaming document {i} describes deterministic curation and packing pipelines for small labs {i * 3}."
+        for i in range(200)
+    ]
+    second = [
+        f"Later document {i} explains FLUX shard verification, decontamination, and dataset mixing {i * 5}."
+        for i in range(200)
+    ]
+    # Duplicates after the checkpoint refer back to documents seen before it.
+    docs = first + second + first[::2] + [d + " Extra note." for d in second[::3]]
+    cfg = StreamingConfig(chunk_size=50, seq_len=128)
+
+    full_dir = tmp_path / "full"
+    full = run_streaming_pipeline(docs, full_dir, cfg)
+    resumed_dir = tmp_path / "resumed"
+    run_streaming_pipeline(docs[:200], resumed_dir, cfg)
+    resumed = run_streaming_pipeline(docs, resumed_dir, cfg)
+
+    assert resumed.resumed_from_record == 200
+    assert resumed.exact_duplicates == full.exact_duplicates > 0
+    assert resumed.near_duplicates == full.near_duplicates
+    assert resumed.unique_docs_packed == full.unique_docs_packed
+    a = [b.tokens for _, _, b in ShardReader(full_dir).iter_blocks()]
+    b = [b.tokens for _, _, b in ShardReader(resumed_dir).iter_blocks()]
+    assert a == b

@@ -153,6 +153,39 @@ class BoundedStreamingDedup:
         return None
 
 
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize the bounded dedup index so a resumed run keeps duplicate history."""
+        return {
+            "next_id": self._next_id,
+            "exact": [[digest, doc_id] for digest, doc_id in self._exact.items()],
+            "entries": [
+                [
+                    doc_id,
+                    list(sig),
+                    sorted(shingles) if shingles is not None else None,
+                    [list(k) for k in bkeys],
+                ]
+                for doc_id, (sig, shingles, bkeys) in self._entries.items()
+            ],
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore a dedup index previously produced by :meth:`state_dict`."""
+        self._next_id = int(state.get("next_id", 0))
+        self._exact = OrderedDict((str(d), int(i)) for d, i in state.get("exact", []))
+        self._entries = OrderedDict()
+        self._buckets = [{} for _ in range(self.bands)]
+        for doc_id, sig, shingles, bkeys in state.get("entries", []):
+            keys = [tuple(int(x) for x in k) for k in bkeys]
+            self._entries[int(doc_id)] = (
+                tuple(int(x) for x in sig),
+                set(int(x) for x in shingles) if shingles is not None else None,
+                keys,
+            )
+            for b, key in enumerate(keys):
+                self._buckets[b].setdefault(key, []).append(int(doc_id))
+
+
 def _write_single_shard(
     blocks: list[PackedBlock],
     output_dir: Path,
@@ -236,11 +269,14 @@ def run_streaming_pipeline(
     entries: list[ShardEntry] = []
     next_block_id = 0
     skip_records = 0
+    dedup_resume_state: dict[str, Any] | None = None
 
     if cfg.resume and ckpt_path.is_file():
         saved = json.loads(ckpt_path.read_text(encoding="utf-8"))
         skip_records = int(saved.get("records_processed", 0))
         report.records_processed = skip_records
+        if "dedup_state" in saved:
+            dedup_resume_state = saved["dedup_state"]
         report.resumed_from_record = skip_records
         report.kept_after_curation = int(saved.get("kept_after_curation", 0))
         report.dropped_by_curation = int(saved.get("dropped_by_curation", 0))
@@ -265,6 +301,8 @@ def run_streaming_pipeline(
             )
 
     dedup = BoundedStreamingDedup(cfg.dedup_config, max_docs=cfg.max_dedup_memory_docs)
+    if dedup_resume_state is not None:
+        dedup.load_state_dict(dedup_resume_state)
     pending_blocks: list[PackedBlock] = []
     pad_id = bpe.pad_id if bpe is not None else 0
 
@@ -295,6 +333,7 @@ def run_streaming_pipeline(
                 "shards_written": report.shards_written,
                 "blocks_written": report.blocks_written,
                 "total_real_tokens": report.total_real_tokens,
+                "dedup_state": dedup.state_dict(),
                 "shards": [
                     {
                         "shard_index": s.shard_index,
