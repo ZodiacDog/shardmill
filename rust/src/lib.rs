@@ -11,6 +11,7 @@ pub mod ffi;
 pub mod json;
 pub mod packing;
 pub mod policy;
+pub mod tokenizer;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
