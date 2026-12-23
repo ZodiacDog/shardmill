@@ -1,0 +1,85 @@
+# ===================================================================
+# shardmill · curation_gate.scrawl - document admission & quality tier gate · SCRAWL (ROSETTA v1.5.0)
+#
+# Inputs: R1 = length_bucket (0:<min, 1:short, 2:medium, 3:rich)
+#         R2 = quality_bucket (0:poor, 1:fair, 2:good, 3:high)
+#         R3 = is_boilerplate_or_repetitive (0/1)
+#         R4 = is_duplicate (0/1)
+# Yields: R10 = decision (0=DROP, 1=KEEP)
+#         R11 = tier (0=REJECT, 1=STANDARD, 2=HIGH_SIGNAL)
+#
+# Author: Michael L. McKnight (ML) · ML Innovations Research Lab
+# Contact: ml.innovations.research.lab@gmail.com · Pheba, Mississippi
+# Contributor: Korg (AI assistant, Grok Bot) · MIT License
+# ===================================================================
+
+# @policy inputs=R1,R2,R3,R4 output=R10,R11
+
+# @inputs-begin
+R9 = state.compare_and_swap(R1, expected=0, new=2)
+R9 = state.compare_and_swap(R2, expected=0, new=3)
+# @inputs-end
+
+if R4: goto reject else: goto check_len
+check_len:
+if R1: goto check_bp else: goto reject
+
+check_bp:
+if R3: goto bp_branch else: goto clean_branch
+
+bp_branch:
+state.store(addr=20, R2)
+if R20: goto bp_q1 else: goto reject
+bp_q1:
+loop R20: goto bp_q2
+if R0: goto reject else: goto reject
+bp_q2:
+loop R20: goto bp_q3
+if R0: goto reject else: goto reject
+bp_q3:
+state.store(addr=21, R1)
+loop R21: goto keep_standard
+if R0: goto reject else: goto reject
+
+clean_branch:
+state.store(addr=20, R2)
+if R20: goto q_ge1 else: goto reject
+
+q_ge1:
+loop R20: goto q_ge2
+state.store(addr=21, R1)
+loop R21: goto keep_standard
+if R0: goto reject else: goto reject
+
+q_ge2:
+loop R20: goto q_ge3
+state.store(addr=21, R1)
+loop R21: goto q2_len_ge2
+if R0: goto keep_standard else: goto keep_standard
+q2_len_ge2:
+loop R21: goto keep_high
+if R0: goto keep_standard else: goto keep_standard
+
+q_ge3:
+state.store(addr=21, R1)
+loop R21: goto keep_high
+if R0: goto keep_standard else: goto keep_standard
+
+keep_high:
+R9 = state.compare_and_swap(R10, expected=0, new=1)
+R9 = state.compare_and_swap(R11, expected=0, new=2)
+yield R10
+yield R11
+halt
+
+keep_standard:
+R9 = state.compare_and_swap(R10, expected=0, new=1)
+R9 = state.compare_and_swap(R11, expected=0, new=1)
+yield R10
+yield R11
+halt
+
+reject:
+yield R10
+yield R11
+halt

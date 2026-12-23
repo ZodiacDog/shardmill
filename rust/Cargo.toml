@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
+# Contributor: Korg (AI assistant, Grok Bot)
+
+[package]
+name = "shardmill"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Michael L. McKnight (ML) <ml.innovations.research.lab@gmail.com>"]
+description = "Deterministic AI data curation, exact+near deduplication, zero-waste sequence packing, and SCRAWL-parity policy gates."
+
+[lib]
+name = "shardmill"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "shardmill-rs"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

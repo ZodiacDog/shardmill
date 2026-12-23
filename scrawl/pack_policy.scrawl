@@ -1,0 +1,64 @@
+# ===================================================================
+# shardmill · pack_policy.scrawl - sequence packing & shard flush policy · SCRAWL (ROSETTA v1.5.0)
+#
+# Inputs: R1 = seq_len_class (0:empty, 1:short, 2:medium, 3:oversize)
+#         R2 = bin_util_bucket (0:low, 1:moderate, 2:full)
+#         R3 = boundary_mode (0:packed_masked, 1:strict_single_doc)
+#         R4 = shard_near_full (0/1)
+# Yields: R10 = pack_action (0=SKIP, 1=PACK_BFD, 2=SPLIT_AND_PACK, 3=ISOLATE_BLOCK)
+#         R11 = flush_shard (0=KEEP_OPEN, 1=FLUSH_SHARD)
+#
+# Author: Michael L. McKnight (ML) · ML Innovations Research Lab
+# Contact: ml.innovations.research.lab@gmail.com · Pheba, Mississippi
+# Contributor: Korg (AI assistant, Grok Bot) · MIT License
+# ===================================================================
+
+# @policy inputs=R1,R2,R3,R4 output=R10,R11
+
+# @inputs-begin
+R9 = state.compare_and_swap(R1, expected=0, new=2)
+R9 = state.compare_and_swap(R2, expected=0, new=1)
+# @inputs-end
+
+if R1: goto non_empty else: goto action_skip
+
+non_empty:
+state.store(addr=20, R1)
+loop R20: goto len_ge2
+if R0: goto check_boundary else: goto check_boundary
+len_ge2:
+loop R20: goto action_split
+if R0: goto check_boundary else: goto check_boundary
+
+check_boundary:
+if R3: goto action_isolate else: goto action_pack
+
+action_skip:
+if R4: goto flush_yes else: goto done
+
+action_pack:
+R9 = state.compare_and_swap(R10, expected=0, new=1)
+if R4: goto flush_yes else: goto done
+
+action_isolate:
+R9 = state.compare_and_swap(R10, expected=0, new=3)
+if R4: goto flush_yes else: goto done
+
+action_split:
+R9 = state.compare_and_swap(R10, expected=0, new=2)
+if R4: goto flush_yes else: goto check_util_full
+check_util_full:
+state.store(addr=21, R2)
+if R21: goto util_ge1 else: goto done
+util_ge1:
+loop R21: goto flush_yes
+if R0: goto done else: goto done
+
+flush_yes:
+R9 = state.compare_and_swap(R11, expected=0, new=1)
+if R0: goto done else: goto done
+
+done:
+yield R10
+yield R11
+halt

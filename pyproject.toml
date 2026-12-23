@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shardmill"
+version = "0.1.0"
+description = "Deterministic AI data curation, exact+near deduplication, zero-waste sequence packing, FLUX 2.1 binary shards, and training-loop efficiency in Python, Rust, and SCRAWL."
+readme = "README.md"
+license = "MIT"
+authors = [
+  { name = "Michael L. McKnight (ML)", email = "ml.innovations.research.lab@gmail.com" },
+]
+requires-python = ">=3.10"
+keywords = ["llm", "training-data", "sequence-packing", "deduplication", "minhash", "flux", "scrawl"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Rust",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+numpy = ["numpy>=1.26"]
+
+[project.scripts]
+shardmill = "shardmill.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["shardmill*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+exclude = ["shardmill/_vendor"]

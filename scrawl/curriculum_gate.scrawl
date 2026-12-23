@@ -1,0 +1,64 @@
+# ===================================================================
+# shardmill · curriculum_gate.scrawl - online sample & grad-norm step gate · SCRAWL (ROSETTA v1.5.0)
+#
+# Inputs: R1 = loss_ratio_bucket (0:easy, 1:normal, 2:high_signal, 3:outlier)
+#         R2 = grad_norm_bucket (0:normal, 1:elevated, 2:spike)
+#         R3 = in_warmup (0/1)
+#         R4 = online_filter_enabled (0/1)
+# Yields: R10 = sample_weight (0=SKIP_BACKWARD, 1=NORMAL_STEP, 2=UPWEIGHT_HIGH_SIGNAL)
+#         R11 = clip_mode (0=NO_CLIP, 1=SOFT_CLIP, 2=HARD_CLIP)
+#
+# Author: Michael L. McKnight (ML) · ML Innovations Research Lab
+# Contact: ml.innovations.research.lab@gmail.com · Pheba, Mississippi
+# Contributor: Korg (AI assistant, Grok Bot) · MIT License
+# ===================================================================
+
+# @policy inputs=R1,R2,R3,R4 output=R10,R11
+
+# @inputs-begin
+R9 = state.compare_and_swap(R1, expected=0, new=2)
+R9 = state.compare_and_swap(R4, expected=0, new=1)
+# @inputs-end
+
+state.store(addr=20, R2)
+if R20: goto grad_ge1 else: goto grad_done
+grad_ge1:
+loop R20: goto grad_spike
+R9 = state.compare_and_swap(R11, expected=0, new=1)
+if R0: goto grad_done else: goto grad_done
+grad_spike:
+R9 = state.compare_and_swap(R11, expected=0, new=2)
+
+state.store(addr=21, R1)
+if R21: goto sp_l1 else: goto grad_done
+sp_l1:
+loop R21: goto sp_l2
+if R0: goto grad_done else: goto grad_done
+sp_l2:
+loop R21: goto emit
+if R0: goto grad_done else: goto grad_done
+
+grad_done:
+if R3: goto weight_normal else: goto check_filter
+check_filter:
+if R4: goto filter_on else: goto weight_normal
+
+filter_on:
+state.store(addr=22, R1)
+if R22: goto l_ge1 else: goto emit
+l_ge1:
+loop R22: goto l_ge2
+if R0: goto weight_normal else: goto weight_normal
+l_ge2:
+loop R22: goto weight_normal
+R9 = state.compare_and_swap(R10, expected=0, new=2)
+if R0: goto emit else: goto emit
+
+weight_normal:
+R9 = state.compare_and_swap(R10, expected=0, new=1)
+if R0: goto emit else: goto emit
+
+emit:
+yield R10
+yield R11
+halt

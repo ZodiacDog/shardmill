@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+shardmill.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+
+# Rust
+rust/target/
+
+# OS
+.DS_Store

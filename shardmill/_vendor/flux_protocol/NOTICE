@@ -1,0 +1,13 @@
+FLUX
+Copyright 2025-2026 Michael L. McKnight / ML Innovations Research Lab
+
+Developed and created by ML Innovations Research Lab (Michael L. McKnight).
+
+Contributor: Korg (AI assistant, Grok Bot) — 2026 audit and 2.0 release: the
+flux_protocol implementation, hardening, wire-format specification, Rust and
+SCRAWL implementations, tests, and documentation that reports only measured
+results.
+
+This product is licensed under the Apache License, Version 2.0 (see the LICENSE file).
+Under section 4(d) of that license, redistributions and derivative works must keep this
+NOTICE file (its attribution notices) with the distribution.

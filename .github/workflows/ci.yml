@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  SCRAWL_REV: 996de9da8f9a0030840f023a07f98135b80670c9   # SCRAWL 1.5.0
+
+jobs:
+  rust:
+    name: Rust (test, clippy, release)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test, clippy, release build
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shardmill-rust
+          path: |
+            rust/target/release/shardmill-rs
+            rust/target/release/libshardmill.so
+
+  python:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    needs: rust
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: shardmill-rust
+          path: rust/target/release
+      - name: Restore executable bit on downloaded binaries
+        run: chmod +x rust/target/release/shardmill-rs
+      - name: Install rosetta (SCRAWL 1.5.0, pinned commit)
+        run: cargo install --locked --git https://github.com/ZodiacDog/SCRAWL-v1.1 --rev "${{ SCRAWL_REV }}" --bin rosetta
+      - name: Install, lint, SCRAWL parity, test
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          ruff check shardmill tests benchmarks scrawl
+          rosetta --version
+          python scrawl/check_scrawl.py --rust rust/target/release/shardmill-rs
+          pytest -v
