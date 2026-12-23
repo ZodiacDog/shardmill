@@ -617,6 +617,171 @@ pub fn curate_corpus(
     report
 }
 
+
+/// Deterministic zero-dependency language detector matching Python shardmill.curation.detect_language.
+pub fn detect_language(text: &str) -> (&'static str, f64) {
+    if text.trim().is_empty() {
+        return ("unknown", 0.0);
+    }
+    let mut total_alpha = 0usize;
+    let mut ru = 0usize;
+    let mut ja = 0usize;
+    let mut ko = 0usize;
+    let mut zh = 0usize;
+    let mut ar = 0usize;
+    for ch in text.chars() {
+        if !ch.is_alphabetic() {
+            continue;
+        }
+        total_alpha += 1;
+        let cp = ch as u32;
+        if (0x0400..=0x04FF).contains(&cp) {
+            ru += 1;
+        } else if (0x3040..=0x30FF).contains(&cp) {
+            ja += 1;
+        } else if (0xAC00..=0xD7AF).contains(&cp) {
+            ko += 1;
+        } else if (0x4E00..=0x9FFF).contains(&cp) {
+            zh += 1;
+        } else if (0x0600..=0x06FF).contains(&cp) {
+            ar += 1;
+        }
+    }
+    if total_alpha == 0 {
+        return ("unknown", 0.0);
+    }
+    let ta = total_alpha as f64;
+    if ja > 0 && ((ja + zh) as f64 / ta) >= 0.40 {
+        let c = (((ja + zh) as f64 / ta).min(1.0) * 1e4).round() / 1e4;
+        return ("ja", c);
+    }
+    for (lang, cnt) in [("ru", ru), ("ko", ko), ("zh", zh), ("ar", ar)] {
+        let ratio = cnt as f64 / ta;
+        if ratio >= 0.40 {
+            return (lang, (ratio.min(1.0) * 1e4).round() / 1e4);
+        }
+    }
+
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    if words.len() < 3 {
+        return ("unknown", 0.0);
+    }
+
+    const TABLES: &[(&str, &[&str])] = &[
+        ("de", &["der", "die", "und", "in", "den", "von", "zu", "das", "mit", "sich", "des", "auf", "für", "ist", "im", "dem", "nicht", "ein", "eine", "als", "auch", "es", "an", "werden"]),
+        ("en", &["the", "and", "of", "to", "in", "is", "that", "for", "it", "with", "as", "was", "on", "are", "by", "this", "be", "from", "or", "an", "which", "have", "not", "at", "we", "can", "their", "has", "more", "will", "into", "than", "each", "when"]),
+        ("es", &["el", "la", "de", "que", "y", "en", "los", "del", "se", "las", "por", "un", "para", "con", "una", "su", "al", "es", "lo", "como", "más", "pero", "sus", "este"]),
+        ("fr", &["le", "de", "un", "être", "et", "à", "il", "avoir", "ne", "je", "son", "que", "se", "qui", "ce", "dans", "en", "du", "elle", "au", "pour", "pas", "les", "des", "une", "sur"]),
+        ("it", &["di", "e", "il", "la", "che", "in", "un", "a", "per", "una", "non", "del", "con", "si", "da", "le", "al", "sono", "come", "anche", "della", "dei", "gli", "nel"]),
+        ("nl", &["de", "van", "een", "het", "en", "in", "is", "dat", "op", "te", "zijn", "voor", "met", "niet", "aan", "ook", "als", "maar", "om", "naar", "bij", "uit", "door", "over"]),
+        ("pt", &["de", "a", "o", "que", "e", "do", "da", "em", "um", "para", "com", "não", "uma", "os", "no", "se", "na", "por", "mais", "as", "dos", "como", "mas", "ao", "ele"]),
+    ];
+
+    let mut best_lang = "unknown";
+    let mut best_hits = 0usize;
+    let mut second_hits = 0usize;
+    for &(lang, sw) in TABLES {
+        let hits = words.iter().filter(|w| sw.contains(&w.as_str())).count();
+        if hits > best_hits {
+            second_hits = best_hits;
+            best_hits = hits;
+            best_lang = lang;
+        } else if hits > second_hits {
+            second_hits = hits;
+        }
+    }
+    if best_hits == 0 {
+        return ("unknown", 0.0);
+    }
+    let density = best_hits as f64 / words.len() as f64;
+    let margin = (best_hits - second_hits) as f64 / best_hits.max(1) as f64;
+    let conf = (0.55 * (density * 3.0).min(1.0) + 0.45 * margin).clamp(0.0, 1.0);
+    (best_lang, (conf * 1e4).round() / 1e4)
+}
+
+/// Evaluate Gopher (Rae et al. 2021) document heuristics. Returns failure reason or None.
+pub fn check_gopher_rules(text: &str) -> Option<&'static str> {
+    let words: Vec<String> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\''))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    let n = words.len();
+    if !(50..=100_000).contains(&n) {
+        return Some("gopher_word_count");
+    }
+    let mean_len = words.iter().map(|w| w.chars().count()).sum::<usize>() as f64 / n as f64;
+    if !(3.0..=10.0).contains(&mean_len) {
+        return Some("gopher_mean_word_len");
+    }
+    let alpha_words = words
+        .iter()
+        .filter(|w| w.chars().any(|c| c.is_alphabetic()))
+        .count();
+    if (alpha_words as f64 / n as f64) < 0.80 {
+        return Some("gopher_alpha_words");
+    }
+    if (text.matches('#').count() as f64 / n as f64) > 0.10
+        || (text.matches("...").count() as f64 / n as f64) > 0.10
+    {
+        return Some("gopher_symbol_ratio");
+    }
+    let lines: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if !lines.is_empty() {
+        let bullets = lines
+            .iter()
+            .filter(|l| l.starts_with('-') || l.starts_with('*') || l.starts_with('•'))
+            .count();
+        let ellipses = lines
+            .iter()
+            .filter(|l| l.ends_with("...") || l.ends_with('…'))
+            .count();
+        if (bullets as f64 / lines.len() as f64) > 0.90 {
+            return Some("gopher_bullet_lines");
+        }
+        if (ellipses as f64 / lines.len() as f64) > 0.30 {
+            return Some("gopher_ellipsis_lines");
+        }
+    }
+    const STOP: &[&str] = &["the", "be", "to", "of", "and", "that", "have", "with"];
+    let stop_hits = words.iter().filter(|w| STOP.contains(&w.as_str())).count();
+    if stop_hits < 2 {
+        return Some("gopher_stopwords");
+    }
+    None
+}
+
+/// Evaluate C4 (Raffel et al. 2020) document heuristics. Returns failure reason or None.
+pub fn check_c4_rules(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    for bad in ["lorem ipsum", "javascript", "{", "}"] {
+        if lower.contains(bad) {
+            return Some("c4_bad_substring");
+        }
+    }
+    let lines: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return Some("c4_empty");
+    }
+    let valid = lines
+        .iter()
+        .filter(|l| {
+            l.split_whitespace().count() >= 5
+                && l.chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, '.' | '!' | '?' | '"' | '\'' | '”'))
+        })
+        .count();
+    if valid < 1 || (valid as f64 / lines.len() as f64) < 0.50 {
+        return Some("c4_terminal_punctuation");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

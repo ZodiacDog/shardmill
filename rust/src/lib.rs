@@ -6,11 +6,14 @@
 //! zero-waste sequence packing, and SCRAWL-parity policy gates (pure std).
 
 pub mod curation;
+pub mod decontam;
 pub mod dedup;
+pub mod mixing;
 pub mod ffi;
 pub mod json;
 pub mod packing;
 pub mod policy;
+pub mod readers;
 pub mod tokenizer;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
 # Contributor: Korg (AI assistant, Grok Bot)
-"""Deterministic document curation, quality scoring, boilerplate trimming, and hygiene scrubbing."""
+"""Deterministic document curation, language detection, Gopher/C4 presets, and hygiene scrubbing."""
 
 from __future__ import annotations
 
@@ -36,6 +36,152 @@ _BOILERPLATE_LINE_RE = re.compile(
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _WORD_RE = re.compile(r"[A-Za-z0-9_']+")
+_ALPHA_WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+# Compact deterministic stopword sets for zero-dependency Latin-script language detection
+_LANG_STOPWORDS: dict[str, frozenset[str]] = {
+    "en": frozenset({
+        "the", "and", "of", "to", "in", "is", "that", "for", "it", "with", "as", "was",
+        "on", "are", "by", "this", "be", "from", "or", "an", "which", "have", "not", "at",
+        "we", "can", "their", "has", "more", "will", "into", "than", "each", "when",
+    }),
+    "es": frozenset({
+        "el", "la", "de", "que", "y", "en", "los", "del", "se", "las", "por", "un",
+        "para", "con", "una", "su", "al", "es", "lo", "como", "más", "pero", "sus", "este",
+    }),
+    "fr": frozenset({
+        "le", "de", "un", "être", "et", "à", "il", "avoir", "ne", "je", "son", "que",
+        "se", "qui", "ce", "dans", "en", "du", "elle", "au", "pour", "pas", "les", "des", "une", "sur",
+    }),
+    "de": frozenset({
+        "der", "die", "und", "in", "den", "von", "zu", "das", "mit", "sich", "des", "auf",
+        "für", "ist", "im", "dem", "nicht", "ein", "eine", "als", "auch", "es", "an", "werden",
+    }),
+    "pt": frozenset({
+        "de", "a", "o", "que", "e", "do", "da", "em", "um", "para", "com", "não", "uma",
+        "os", "no", "se", "na", "por", "mais", "as", "dos", "como", "mas", "ao", "ele",
+    }),
+    "it": frozenset({
+        "di", "e", "il", "la", "che", "in", "un", "a", "per", "una", "non", "del",
+        "con", "si", "da", "le", "al", "sono", "come", "anche", "della", "dei", "gli", "nel",
+    }),
+    "nl": frozenset({
+        "de", "van", "een", "het", "en", "in", "is", "dat", "op", "te", "zijn", "voor",
+        "met", "niet", "aan", "ook", "als", "maar", "om", "naar", "bij", "uit", "door", "over",
+    }),
+}
+
+_GOPHER_STOPWORDS = frozenset({"the", "be", "to", "of", "and", "that", "have", "with"})
+_C4_BAD_SUBSTRINGS = ("lorem ipsum", "javascript", "{", "}")
+
+
+def detect_language(text: str) -> tuple[str, float]:
+    """Deterministic zero-dependency language detector (ISO 639-1 code, confidence in [0, 1]).
+
+    Detects non-Latin scripts (ru/Cyrillic, zh/Han, ja/Kana, ko/Hangul, ar/Arabic) by Unicode
+    character ranges, and Latin-script languages (en, es, fr, de, pt, it, nl) by stopword density.
+    """
+    if not text or not text.strip():
+        return ("unknown", 0.0)
+
+    script_counts: Counter[str] = Counter()
+    total_alpha = 0
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        total_alpha += 1
+        cp = ord(ch)
+        if 0x0400 <= cp <= 0x04FF:
+            script_counts["ru"] += 1
+        elif 0x3040 <= cp <= 0x30FF:
+            script_counts["ja"] += 1
+        elif 0xAC00 <= cp <= 0xD7AF:
+            script_counts["ko"] += 1
+        elif 0x4E00 <= cp <= 0x9FFF:
+            script_counts["zh"] += 1
+        elif 0x0600 <= cp <= 0x06FF:
+            script_counts["ar"] += 1
+        elif cp < 0x0250:
+            script_counts["latin"] += 1
+
+    if total_alpha == 0:
+        return ("unknown", 0.0)
+
+    # Japanese uses both Kana and Han characters
+    if script_counts["ja"] > 0 and (script_counts["ja"] + script_counts["zh"]) / total_alpha >= 0.4:
+        conf = min(1.0, (script_counts["ja"] + script_counts["zh"]) / total_alpha)
+        return ("ja", round(conf, 4))
+
+    for non_latin in ("ru", "ko", "zh", "ar"):
+        ratio = script_counts[non_latin] / total_alpha
+        if ratio >= 0.40:
+            return (non_latin, round(min(1.0, ratio), 4))
+
+    words = [w.lower() for w in _ALPHA_WORD_RE.findall(text)]
+    if len(words) < 3:
+        return ("unknown", 0.0)
+
+    scores: dict[str, int] = {}
+    for lang, sw in _LANG_STOPWORDS.items():
+        scores[lang] = sum(1 for w in words if w in sw)
+
+    # Deterministic tie-breaking: highest count, then alphabetical language code
+    best_lang, best_hits = min(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    if best_hits == 0:
+        return ("unknown", 0.0)
+
+    second_hits = max((v for k, v in scores.items() if k != best_lang), default=0)
+    density = best_hits / len(words)
+    margin = (best_hits - second_hits) / max(best_hits, 1)
+    confidence = min(1.0, max(0.0, 0.55 * min(1.0, density * 3.0) + 0.45 * margin))
+    return (best_lang, round(confidence, 4))
+
+
+def check_gopher_rules(text: str, words: Sequence[str]) -> str | None:
+    """Evaluate Gopher (Rae et al. 2021) document quality heuristics. Returns failure reason or None."""
+    n = len(words)
+    if n < 50 or n > 100_000:
+        return "gopher_word_count"
+    mean_len = sum(len(w) for w in words) / n
+    if mean_len < 3.0 or mean_len > 10.0:
+        return "gopher_mean_word_len"
+    alpha_words = sum(1 for w in words if any(ch.isalpha() for ch in w))
+    if alpha_words / n < 0.80:
+        return "gopher_alpha_words"
+    hash_count = text.count("#")
+    ellipsis_count = text.count("...")
+    if (hash_count / n) > 0.10 or (ellipsis_count / n) > 0.10:
+        return "gopher_symbol_ratio"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if lines:
+        bullet_lines = sum(1 for ln in lines if ln.startswith(("-", "*", "•")))
+        ellipsis_lines = sum(1 for ln in lines if ln.endswith(("...", "…")))
+        if bullet_lines / len(lines) > 0.90:
+            return "gopher_bullet_lines"
+        if ellipsis_lines / len(lines) > 0.30:
+            return "gopher_ellipsis_lines"
+    stop_hits = sum(1 for w in words if w in _GOPHER_STOPWORDS)
+    if stop_hits < 2:
+        return "gopher_stopwords"
+    return None
+
+
+def check_c4_rules(text: str) -> str | None:
+    """Evaluate C4 (Raffel et al. 2020) document quality heuristics. Returns failure reason or None."""
+    lower = text.lower()
+    for bad in _C4_BAD_SUBSTRINGS:
+        if bad in lower:
+            return "c4_bad_substring"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return "c4_empty"
+    valid_lines = 0
+    for ln in lines:
+        if len(ln.split()) >= 5 and ln[-1] in (".", "!", "?", '"', "'", "”"):
+            valid_lines += 1
+    if valid_lines < 1 or (valid_lines / len(lines)) < 0.50:
+        return "c4_terminal_punctuation"
+    return None
 
 
 @dataclass(frozen=True)
@@ -51,6 +197,63 @@ class CurationConfig:
     min_entropy_bits: float = 2.2
     trim_boilerplate: bool = True
     scrub_hygiene: bool = False
+    preset: str = "default"
+    allowed_languages: tuple[str, ...] | None = None
+    min_lang_confidence: float = 0.25
+
+    @classmethod
+    def from_preset(
+        cls,
+        preset: str = "default",
+        *,
+        allowed_languages: Sequence[str] | None = None,
+        scrub_hygiene: bool = False,
+    ) -> CurationConfig:
+        """Build a CurationConfig from a named preset: 'default', 'gopher', 'c4', or 'strict'."""
+        p = preset.lower()
+        langs = tuple(lang.lower() for lang in allowed_languages) if allowed_languages else None
+        if p == "default":
+            return cls(preset="default", allowed_languages=langs, scrub_hygiene=scrub_hygiene)
+        if p == "gopher":
+            return cls(
+                min_chars=200,
+                max_chars=500_000,
+                min_alpha_ratio=0.60,
+                max_symbol_ratio=0.15,
+                max_line_dup_ratio=0.35,
+                max_ngram_dup_ratio=0.30,
+                min_entropy_bits=2.5,
+                preset="gopher",
+                allowed_languages=langs,
+                scrub_hygiene=scrub_hygiene,
+            )
+        if p == "c4":
+            return cls(
+                min_chars=100,
+                max_chars=200_000,
+                min_alpha_ratio=0.55,
+                max_symbol_ratio=0.20,
+                max_line_dup_ratio=0.40,
+                max_ngram_dup_ratio=0.35,
+                min_entropy_bits=2.4,
+                preset="c4",
+                allowed_languages=langs,
+                scrub_hygiene=scrub_hygiene,
+            )
+        if p == "strict":
+            return cls(
+                min_chars=128,
+                max_chars=150_000,
+                min_alpha_ratio=0.65,
+                max_symbol_ratio=0.12,
+                max_line_dup_ratio=0.25,
+                max_ngram_dup_ratio=0.25,
+                min_entropy_bits=2.8,
+                preset="strict",
+                allowed_languages=langs,
+                scrub_hygiene=scrub_hygiene,
+            )
+        raise ValueError(f"Unknown curation preset {preset!r} (expected default, gopher, c4, strict)")
 
 
 @dataclass(frozen=True)
@@ -83,6 +286,8 @@ class CurationRecord:
     text: str
     metrics: DocumentMetrics
     redactions: int = 0
+    language: str = "unknown"
+    lang_confidence: float = 0.0
 
     @property
     def kept(self) -> bool:
@@ -287,6 +492,29 @@ def curate_document(
     else:
         reason = "low_quality"
 
+    lang = "unknown"
+    lang_conf = 0.0
+    if decision == policy.DECISION_KEEP and cfg.allowed_languages is not None:
+        lang, lang_conf = detect_language(cleaned)
+        if lang not in cfg.allowed_languages or lang_conf < cfg.min_lang_confidence:
+            decision = policy.DECISION_DROP
+            tier = policy.TIER_REJECT
+            reason = f"language_mismatch:{lang}"
+
+    if decision == policy.DECISION_KEEP and cfg.preset == "gopher":
+        words = [w.lower() for w in _WORD_RE.findall(cleaned)]
+        gopher_fail = check_gopher_rules(cleaned, words)
+        if gopher_fail is not None:
+            decision = policy.DECISION_DROP
+            tier = policy.TIER_REJECT
+            reason = gopher_fail
+    elif decision == policy.DECISION_KEEP and cfg.preset == "c4":
+        c4_fail = check_c4_rules(cleaned)
+        if c4_fail is not None:
+            decision = policy.DECISION_DROP
+            tier = policy.TIER_REJECT
+            reason = c4_fail
+
     return CurationRecord(
         doc_index=doc_index,
         doc_id=doc_id or f"doc-{doc_index}",
@@ -296,6 +524,8 @@ def curate_document(
         text=cleaned,
         metrics=metrics,
         redactions=redactions,
+        language=lang,
+        lang_confidence=lang_conf,
     )
 
 

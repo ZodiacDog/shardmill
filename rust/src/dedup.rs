@@ -370,6 +370,185 @@ pub fn deduplicate_documents(documents: &[String], cfg: &DedupConfig) -> Result<
     Ok(report)
 }
 
+
+#[derive(Debug, Clone)]
+pub struct ParagraphDedupConfig {
+    pub min_paragraph_chars: usize,
+    pub max_occurrences: usize,
+    pub drop_empty_documents: bool,
+}
+
+impl Default for ParagraphDedupConfig {
+    fn default() -> Self {
+        Self {
+            min_paragraph_chars: 32,
+            max_occurrences: 1,
+            drop_empty_documents: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParagraphDedupReport {
+    pub total_documents: usize,
+    pub kept_documents: usize,
+    pub total_paragraphs: usize,
+    pub removed_paragraphs: usize,
+    pub documents: Vec<String>,
+    pub kept_indices: Vec<usize>,
+}
+
+/// Remove duplicate paragraphs across a corpus while preserving unique paragraphs.
+pub fn deduplicate_paragraphs(
+    documents: &[String],
+    cfg: &ParagraphDedupConfig,
+) -> ParagraphDedupReport {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut report = ParagraphDedupReport::default();
+
+    for (idx, doc) in documents.iter().enumerate() {
+        report.total_documents += 1;
+        let mut raw_paras = Vec::new();
+        let mut buf: Vec<&str> = Vec::new();
+        for line in doc.trim().lines() {
+            if line.trim().is_empty() {
+                if !buf.is_empty() {
+                    raw_paras.push(buf.join("\n"));
+                    buf.clear();
+                }
+            } else {
+                buf.push(line);
+            }
+        }
+        if !buf.is_empty() {
+            raw_paras.push(buf.join("\n"));
+        }
+
+        let mut kept_paras = Vec::new();
+        for para in raw_paras {
+            let p = para.trim();
+            if p.is_empty() {
+                continue;
+            }
+            report.total_paragraphs += 1;
+            if p.chars().count() < cfg.min_paragraph_chars {
+                kept_paras.push(p.to_string());
+                continue;
+            }
+            let h = exact_hash(p);
+            let cnt = seen.get(&h).copied().unwrap_or(0);
+            if cnt >= cfg.max_occurrences {
+                report.removed_paragraphs += 1;
+                continue;
+            }
+            seen.insert(h, cnt + 1);
+            kept_paras.push(p.to_string());
+        }
+
+        if !kept_paras.is_empty() || !cfg.drop_empty_documents {
+            report.kept_documents += 1;
+            report.kept_indices.push(idx);
+            report.documents.push(kept_paras.join("\n\n"));
+        }
+    }
+    report
+}
+
+#[derive(Debug, Clone)]
+pub struct SemanticDedupConfig {
+    pub cosine_threshold: f64,
+    pub embedding_dim: usize,
+    pub char_ngram: usize,
+}
+
+impl Default for SemanticDedupConfig {
+    fn default() -> Self {
+        Self {
+            cosine_threshold: 0.88,
+            embedding_dim: 128,
+            char_ngram: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SemanticDedupReport {
+    pub total: usize,
+    pub kept: usize,
+    pub semantic_duplicates: usize,
+    pub kept_indices: Vec<usize>,
+    pub dropped_indices: Vec<usize>,
+}
+
+/// Deterministic zero-dependency L2-normalized signed projection embedding matching Python.
+pub fn hash_projection_embed(text: &str, dim: usize, char_ngram: usize) -> Vec<f64> {
+    let mut vec = vec![0.0f64; dim];
+    if dim == 0 {
+        return vec;
+    }
+    let norm = normalize_text(text);
+    if norm.is_empty() {
+        return vec;
+    }
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    let mut features = Vec::new();
+    for w in &words {
+        features.push(format!("w:{w}"));
+    }
+    for win in words.windows(2) {
+        features.push(format!("b:{}_{}", win[0], win[1]));
+    }
+    let chars: Vec<char> = norm.chars().collect();
+    if chars.len() >= char_ngram && char_ngram > 0 {
+        let step = (chars.len() / 512).max(1);
+        let mut i = 0;
+        while i + char_ngram <= chars.len() {
+            let sub: String = chars[i..i + char_ngram].iter().collect();
+            features.push(format!("c:{sub}"));
+            i += step;
+        }
+    }
+    for feat in features {
+        let digest = sha256(feat.as_bytes());
+        let val = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        let bucket = (val as usize) % dim;
+        let sign = if (val >> 63) == 0 { 1.0 } else { -1.0 };
+        vec[bucket] += sign;
+    }
+    let mag: f64 = vec.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if mag > 0.0 {
+        let inv = 1.0 / mag;
+        for x in &mut vec {
+            *x *= inv;
+        }
+    }
+    vec
+}
+
+pub fn semantic_deduplicate(documents: &[String], cfg: &SemanticDedupConfig) -> SemanticDedupReport {
+    let mut report = SemanticDedupReport {
+        total: documents.len(),
+        ..Default::default()
+    };
+    let mut kept_vecs: Vec<(usize, Vec<f64>)> = Vec::new();
+    for (idx, doc) in documents.iter().enumerate() {
+        let vec = hash_projection_embed(doc, cfg.embedding_dim, cfg.char_ngram);
+        let is_dup = kept_vecs.iter().any(|(_, rep)| {
+            let dot: f64 = vec.iter().zip(rep.iter()).map(|(a, b)| a * b).sum();
+            dot >= cfg.cosine_threshold
+        });
+        if is_dup {
+            report.semantic_duplicates += 1;
+            report.dropped_indices.push(idx);
+        } else {
+            kept_vecs.push((idx, vec));
+            report.kept += 1;
+            report.kept_indices.push(idx);
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
