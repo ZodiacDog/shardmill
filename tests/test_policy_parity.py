@@ -239,7 +239,7 @@ def test_rust_cli_policy_check_without_gate_returns_all_three(gate: str, rust_bi
     )
     assert proc.returncode == 0, proc.stderr
     rows = {row["gate"]: row for row in json.loads(proc.stdout)}
-    assert set(rows) == {"curation", "pack", "curriculum"}
+    assert set(rows) == {"curation", "pack", "curriculum", "admission_v2"}
     k1, k2 = GATES[gate]["keys"]  # type: ignore[misc]
     expected = GATES[gate]["py"](*values)  # type: ignore[operator]
     assert (rows[gate][k1], rows[gate][k2]) == tuple(expected)
@@ -252,7 +252,7 @@ def test_rust_cli_exhaustive_ffi_self_check(rust_bin: str) -> None:
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout)
     assert summary["ffi_parity"] is True
-    assert summary["input_tuples_checked"] == 64
+    assert summary["input_tuples_checked"] == 96
 
 
 def test_rust_cli_rejects_bad_policy_arguments(rust_bin: str) -> None:
@@ -433,6 +433,6 @@ def test_scrawl_check_script_passes_with_rust() -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     data = json.loads(proc.stdout)
     assert data["ok"] is True
-    assert sum(p["domain_size"] for p in data["programs"]) == 160
+    assert sum(p["domain_size"] for p in data["programs"]) == 184
     assert data["rust"]["ok"] is True
-    assert data["rust"]["checked"] == 160
+    assert data["rust"]["checked"] == 184

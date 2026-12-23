@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shardmill"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic AI data curation, exact+near deduplication, zero-waste sequence packing, FLUX 2.1 binary shards, and training-loop efficiency in Python, Rust, and SCRAWL."
 readme = "README.md"
 license = "MIT"
@@ -29,6 +29,10 @@ classifiers = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.6"]
 numpy = ["numpy>=1.26"]
+parquet = ["pyarrow>=14.0"]
+torch = ["torch>=2.1"]
+trl = ["datasets>=2.18"]
+embeddings = ["sentence-transformers>=2.6"]
 
 [project.scripts]
 shardmill = "shardmill.cli:main"

@@ -311,7 +311,7 @@ def test_rust_policy_check(rust_bin: str) -> None:
     assert proc.returncode == 0
     assert json.loads(proc.stdout) == [{"gate": "curriculum", "sample_weight": 2, "clip_mode": 1}]
     allg = json.loads(run([rust_bin, "policy-check", "3", "3", "0", "0"]).stdout)
-    assert {r["gate"] for r in allg} == {"curation", "pack", "curriculum"}
+    assert {r["gate"] for r in allg} == {"curation", "pack", "curriculum", "admission_v2"}
 
 
 # ---------------------------------------------------------------------------
