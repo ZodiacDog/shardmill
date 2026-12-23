@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _tools import shardmill_console_script
 
 from shardmill.dedup import (
     DedupConfig,
@@ -320,7 +321,7 @@ def test_python_rust_dedup_parity(
 
     opts = ["--threshold", str(threshold), "--ngram-size", str(ngram), "--num-perm", str(num_perm)]
     py_out, rs_out = tmp_path / "py.jsonl", tmp_path / "rs.jsonl"
-    py = _run([str(ROOT / ".venv" / "bin" / "shardmill"), "dedup", str(src), "-o", str(py_out), *opts])
+    py = _run([shardmill_console_script(), "dedup", str(src), "-o", str(py_out), *opts])
     rs = _run([rust_bin, "dedup", str(src), "-o", str(rs_out), *opts])
     assert py.returncode == 0, py.stderr
     assert rs.returncode == 0, rs.stderr

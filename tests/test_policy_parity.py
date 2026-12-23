@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -421,7 +422,7 @@ def test_curriculum_gate_semantics() -> None:
 def test_scrawl_check_script_passes_with_rust() -> None:
     _ensure_rust_built()
     proc = subprocess.run(
-        [os.fspath(ROOT / ".venv" / "bin" / "python"), str(SCRAWL_DIR / "check_scrawl.py"),
+        [sys.executable, str(SCRAWL_DIR / "check_scrawl.py"),
          "--rust", str(RUST_BIN), "--json"],
         capture_output=True,
         text=True,

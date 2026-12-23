@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _tools import shardmill_console_script
 
 from shardmill.packing import (
     PackedBlock,
@@ -402,7 +403,7 @@ def test_python_rust_pack_parity(
     src = tmp_path / "docs.jsonl"
     src.write_text("\n".join(json.dumps({"text": d}) for d in docs) + "\n", encoding="utf-8")
     opts = ["--seq-len", str(seq_len), "--strategy", strategy] + (["--boundary-mode"] if boundary else [])
-    py = _run([str(ROOT / ".venv" / "bin" / "shardmill"), "pack", str(src), *opts])
+    py = _run([shardmill_console_script(), "pack", str(src), *opts])
     rs = _run([rust_bin, "pack", str(src), *opts])
     assert py.returncode == 0, py.stderr
     assert rs.returncode == 0, rs.stderr
@@ -422,7 +423,7 @@ def test_plain_text_input_pack_parity(rust_bin: str, tmp_path: Path) -> None:
     docs = _docs(80, seed=8)
     src = tmp_path / "docs.txt"
     src.write_text("\n".join(docs) + "\n", encoding="utf-8")
-    py = _run([str(ROOT / ".venv" / "bin" / "shardmill"), "pack", str(src), "--seq-len", "48"])
+    py = _run([shardmill_console_script(), "pack", str(src), "--seq-len", "48"])
     rs = _run([rust_bin, "pack", str(src), "--seq-len", "48"])
     assert py.returncode == 0 and rs.returncode == 0
     assert json.loads(py.stdout) == json.loads(rs.stdout)

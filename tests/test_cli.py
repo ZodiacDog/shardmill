@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _tools import shardmill_console_script
 
 from shardmill import __version__
 from shardmill.flux_shards import ShardReader
@@ -82,7 +83,7 @@ def test_python_help_lists_all_subcommands() -> None:
 
 
 def test_python_console_script_installed() -> None:
-    exe = ROOT / ".venv" / "bin" / "shardmill"
+    exe = Path(shardmill_console_script())
     assert exe.is_file()
     assert run([str(exe), "--help"]).returncode == 0
 

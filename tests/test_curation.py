@@ -15,6 +15,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+from _tools import shardmill_console_script
 
 from shardmill import policy
 from shardmill.curation import (
@@ -403,7 +404,7 @@ def test_python_rust_curate_parity(
     py_out = tmp_path / "py_kept.jsonl"
     rs_out = tmp_path / "rs_kept.jsonl"
     extra = ["--scrub-hygiene"] if scrub else []
-    py = _run([str(ROOT / ".venv" / "bin" / "shardmill"), "curate", str(src), "-o", str(py_out), "--min-chars", str(min_chars), *extra])
+    py = _run([shardmill_console_script(), "curate", str(src), "-o", str(py_out), "--min-chars", str(min_chars), *extra])
     rs = _run([rust_bin, "curate", str(src), "-o", str(rs_out), "--min-chars", str(min_chars), *extra])
     assert py.returncode == 0, py.stderr
     assert rs.returncode == 0, rs.stderr
