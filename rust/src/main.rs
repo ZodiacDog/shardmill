@@ -41,8 +41,20 @@ impl Args {
         let mut positional = Vec::new();
         let mut flags = Vec::new();
         let mut i = 0;
+        let mut end_of_flags = false;
         while i < raw.len() {
             let a = &raw[i];
+            if end_of_flags {
+                positional.push(a.clone());
+                i += 1;
+                continue;
+            }
+            if a == "--" {
+                // Everything after "--" is positional, so text starting with '-' can be tokenized.
+                end_of_flags = true;
+                i += 1;
+                continue;
+            }
             if let Some(name) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) {
                 if let Some((k, v)) = name.split_once('=') {
                     flags.push((k.to_string(), Some(v.to_string())));

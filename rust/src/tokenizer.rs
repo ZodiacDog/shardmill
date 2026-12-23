@@ -38,24 +38,46 @@ pub fn bytes_to_unicode() -> [char; 256] {
     table
 }
 
-fn is_letter(ch: char) -> bool {
+fn in_ranges(ch: char, ranges: &[(u32, u32)]) -> bool {
     let o = ch as u32;
-    (65..=90).contains(&o) || (97..=122).contains(&o) || (o >= 128 && ch.is_alphabetic())
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if o < lo {
+                std::cmp::Ordering::Greater
+            } else if o > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
-fn is_ascii_digit(ch: char) -> bool {
-    ch.is_ascii_digit()
+/// Unicode letter (regex `\p{L}`), matching `shardmill.tokenizer._is_letter`.
+fn is_letter(ch: char) -> bool {
+    in_ranges(ch, crate::unicode_tables::LETTER_RANGES)
 }
 
-fn is_newline(ch: char) -> bool {
-    ch == '\r' || ch == '\n'
+/// Unicode number (regex `\p{N}`), matching `shardmill.tokenizer._is_number`.
+fn is_number(ch: char) -> bool {
+    in_ranges(ch, crate::unicode_tables::NUMBER_RANGES)
 }
 
-fn is_space(ch: char) -> bool {
-    ch.is_whitespace()
+/// Unicode White_Space characters matched by the regex crate's `\s`.
+fn is_gpt2_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' ' | '\u{85}' | '\u{a0}' | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
 }
 
-/// Deterministic GPT-2-style pre-tokenizer matching `shardmill.tokenizer.pretokenize` exactly.
+/// GPT-2 pre-tokenizer matching the reference regex exactly:
+///
+/// `'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+///
+/// Identical to `shardmill.tokenizer.pretokenize`.
 pub fn pretokenize(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
@@ -63,100 +85,79 @@ pub fn pretokenize(text: &str) -> Vec<String> {
     let mut i = 0usize;
 
     while i < n {
-        // 1. Contractions
+        // 1. Contractions: 's 'd 'm 't 'll 've 're (case-sensitive)
         if chars[i] == '\'' {
             if i + 2 < n {
-                let c1 = chars[i + 1].to_ascii_lowercase();
-                let c2 = chars[i + 2].to_ascii_lowercase();
-                if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+                let c1 = chars[i + 1];
+                let c2 = chars[i + 2];
+                if (c1 == 'l' && c2 == 'l') || (c1 == 'v' && c2 == 'e') || (c1 == 'r' && c2 == 'e') {
                     pieces.push(chars[i..i + 3].iter().collect());
                     i += 3;
                     continue;
                 }
             }
-            if i + 1 < n {
-                let c1 = chars[i + 1].to_ascii_lowercase();
-                if matches!(c1, 's' | 't' | 'm' | 'd') {
-                    pieces.push(chars[i..i + 2].iter().collect());
-                    i += 2;
-                    continue;
-                }
+            if i + 1 < n && matches!(chars[i + 1], 's' | 'd' | 'm' | 't') {
+                pieces.push(chars[i..i + 2].iter().collect());
+                i += 2;
+                continue;
             }
         }
 
         let ch = chars[i];
-        // 2. Optional single space followed by letters, digits, or punctuation
-        if ch == ' ' && i + 1 < n && !is_space(chars[i + 1]) {
-            let nxt = chars[i + 1];
-            let start = i;
-            i += 1;
-            if is_letter(nxt) {
-                while i < n && is_letter(chars[i]) {
-                    i += 1;
+        // 2-4. Optional single leading space, then letters, numbers, or other symbols
+        let mut j = i;
+        if ch == ' ' && i + 1 < n && !is_gpt2_space(chars[i + 1]) {
+            j = i + 1;
+        }
+        if j < n {
+            let c = chars[j];
+            if is_letter(c) {
+                let mut k = j;
+                while k < n && is_letter(chars[k]) {
+                    k += 1;
                 }
-            } else if is_ascii_digit(nxt) {
-                while i < n && is_ascii_digit(chars[i]) {
-                    i += 1;
+                pieces.push(chars[i..k].iter().collect());
+                i = k;
+                continue;
+            }
+            if is_number(c) {
+                let mut k = j;
+                while k < n && is_number(chars[k]) {
+                    k += 1;
                 }
-            } else {
-                while i < n
-                    && !is_space(chars[i])
-                    && !is_letter(chars[i])
-                    && !is_ascii_digit(chars[i])
-                {
-                    i += 1;
+                pieces.push(chars[i..k].iter().collect());
+                i = k;
+                continue;
+            }
+            if !is_gpt2_space(c) {
+                let mut k = j;
+                while k < n && !is_gpt2_space(chars[k]) && !is_letter(chars[k]) && !is_number(chars[k]) {
+                    k += 1;
                 }
+                pieces.push(chars[i..k].iter().collect());
+                i = k;
+                continue;
             }
-            pieces.push(chars[start..i].iter().collect());
+        }
+
+        // 5-6. Whitespace runs
+        if is_gpt2_space(ch) {
+            let mut k = i;
+            while k < n && is_gpt2_space(chars[k]) {
+                k += 1;
+            }
+            if k < n && k - i > 1 {
+                // `\s+(?!\S)`: the final whitespace char starts the next piece
+                k -= 1;
+            }
+            pieces.push(chars[i..k].iter().collect());
+            i = k;
             continue;
         }
 
-        // 3. Direct letter run
-        if is_letter(ch) {
-            let start = i;
-            while i < n && is_letter(chars[i]) {
-                i += 1;
-            }
-            pieces.push(chars[start..i].iter().collect());
-            continue;
-        }
-
-        // 4. Direct digit run
-        if is_ascii_digit(ch) {
-            let start = i;
-            while i < n && is_ascii_digit(chars[i]) {
-                i += 1;
-            }
-            pieces.push(chars[start..i].iter().collect());
-            continue;
-        }
-
-        // 5. Direct punctuation/symbol run
-        if !is_space(ch) {
-            let start = i;
-            while i < n
-                && !is_space(chars[i])
-                && !is_letter(chars[i])
-                && !is_ascii_digit(chars[i])
-            {
-                i += 1;
-            }
-            pieces.push(chars[start..i].iter().collect());
-            continue;
-        }
-
-        // 6. Whitespace / newline run
-        let start = i;
-        if is_newline(ch) {
-            while i < n && is_newline(chars[i]) {
-                i += 1;
-            }
-        } else {
-            while i < n && is_space(chars[i]) && !is_newline(chars[i]) {
-                i += 1;
-            }
-        }
-        pieces.push(chars[start..i].iter().collect());
+        // Unreachable: every char is a letter, number, whitespace, or symbol.
+        pieces.push(ch.to_string());
+        i += 1;
     }
 
     pieces

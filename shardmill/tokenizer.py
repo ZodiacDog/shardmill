@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import os
+import unicodedata
+from functools import lru_cache
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -53,113 +55,112 @@ _BYTE_ENCODER: dict[int, str] = bytes_to_unicode()
 _BYTE_DECODER: dict[str, int] = {v: k for k, v in _BYTE_ENCODER.items()}
 
 
-def _is_ascii_letter(ch: str) -> bool:
-    o = ord(ch)
-    return (65 <= o <= 90) or (97 <= o <= 122) or (o >= 128 and ch.isalpha())
+@lru_cache(maxsize=None)
+def _unicode_category(ch: str) -> str:
+    return unicodedata.category(ch)
 
 
-def _is_ascii_digit(ch: str) -> bool:
-    o = ord(ch)
-    return 48 <= o <= 57
+def _is_letter(ch: str) -> bool:
+    """Unicode letter (regex \\p{L}), as used by the GPT-2 pre-tokenizer."""
+    return _unicode_category(ch).startswith("L")
 
 
-def _is_newline(ch: str) -> bool:
-    return ch in ("\r", "\n")
+def _is_number(ch: str) -> bool:
+    """Unicode number (regex \\p{N}), as used by the GPT-2 pre-tokenizer."""
+    return _unicode_category(ch).startswith("N")
 
 
-def _is_space(ch: str) -> bool:
-    return ch.isspace()
+# The Unicode White_Space characters matched by the regex crate's \\s (used by GPT-2 / tiktoken).
+_GPT2_WHITESPACE: frozenset[str] = frozenset(
+    "\t\n\x0b\x0c\r \x85\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _is_gpt2_space(ch: str) -> bool:
+    return ch in _GPT2_WHITESPACE
 
 
 def pretokenize(text: str) -> list[str]:
-    """Deterministic GPT-2-style pre-tokenizer matching rust/src/tokenizer.rs exactly.
+    """GPT-2 pre-tokenizer, matching the reference regex exactly.
 
-    Splits text into:
-    - English contractions ('s, 't, 're, 've, 'm, 'll, 'd; case-insensitive)
-    - Optional single leading space + contiguous letters
-    - Optional single leading space + contiguous ASCII digits
-    - Optional single leading space + contiguous non-space non-alphanumeric punctuation
-    - Whitespace / newline runs
+    Implements::
+
+        '(?:[sdmt]|ll|ve|re)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+
+
+    as used by GPT-2, tiktoken (gpt2 encoding), and Hugging Face ``ByteLevel``
+    pre-tokenizers with ``use_regex=True``. Contractions are case-sensitive, a
+    single leading ASCII space joins the following word, and in a whitespace run
+    followed by a non-space character the last whitespace character joins that
+    next piece. rust/src/tokenizer.rs implements the identical state machine.
     """
     pieces: list[str] = []
     n = len(text)
     i = 0
     while i < n:
-        # 1. Contractions
+        # 1. Contractions: 's 'd 'm 't 'll 've 're
         if text[i] == "'":
-            rest2 = text[i + 1 : i + 3].lower()
-            if rest2 in ("re", "ve", "ll"):
+            two = text[i + 1 : i + 3]
+            one = text[i + 1 : i + 2]
+            if two in ("ll", "ve", "re"):
                 pieces.append(text[i : i + 3])
                 i += 3
                 continue
-            rest1 = text[i + 1 : i + 2].lower()
-            if rest1 in ("s", "t", "m", "d"):
+            if one in ("s", "d", "m", "t"):
                 pieces.append(text[i : i + 2])
                 i += 2
                 continue
 
         ch = text[i]
-        # 2. Optional single space followed by letters, digits, or punctuation
-        if ch == " " and i + 1 < n and not _is_space(text[i + 1]):
-            nxt = text[i + 1]
-            start = i
-            i += 1
-            if _is_ascii_letter(nxt):
-                while i < n and _is_ascii_letter(text[i]):
-                    i += 1
-            elif _is_ascii_digit(nxt):
-                while i < n and _is_ascii_digit(text[i]):
-                    i += 1
-            else:
+        # 2-4. Optional single leading space, then letters, numbers, or other symbols
+        j = i
+        if ch == " " and i + 1 < n and not _is_gpt2_space(text[i + 1]):
+            j = i + 1
+        if j < n:
+            c = text[j]
+            if _is_letter(c):
+                k = j
+                while k < n and _is_letter(text[k]):
+                    k += 1
+                pieces.append(text[i:k])
+                i = k
+                continue
+            if _is_number(c):
+                k = j
+                while k < n and _is_number(text[k]):
+                    k += 1
+                pieces.append(text[i:k])
+                i = k
+                continue
+            if not _is_gpt2_space(c):
+                k = j
                 while (
-                    i < n
-                    and not _is_space(text[i])
-                    and not _is_ascii_letter(text[i])
-                    and not _is_ascii_digit(text[i])
+                    k < n
+                    and not _is_gpt2_space(text[k])
+                    and not _is_letter(text[k])
+                    and not _is_number(text[k])
                 ):
-                    i += 1
-            pieces.append(text[start:i])
+                    k += 1
+                pieces.append(text[i:k])
+                i = k
+                continue
+
+        # 5-6. Whitespace runs
+        if _is_gpt2_space(ch):
+            k = i
+            while k < n and _is_gpt2_space(text[k]):
+                k += 1
+            if k < n and k - i > 1:
+                # \\s+(?!\\S): the final whitespace char starts the next piece
+                k -= 1
+            pieces.append(text[i:k])
+            i = k
             continue
 
-        # 3. Direct letter run
-        if _is_ascii_letter(ch):
-            start = i
-            while i < n and _is_ascii_letter(text[i]):
-                i += 1
-            pieces.append(text[start:i])
-            continue
-
-        # 4. Direct digit run
-        if _is_ascii_digit(ch):
-            start = i
-            while i < n and _is_ascii_digit(text[i]):
-                i += 1
-            pieces.append(text[start:i])
-            continue
-
-        # 5. Direct punctuation/symbol run
-        if not _is_space(ch):
-            start = i
-            while (
-                i < n
-                and not _is_space(text[i])
-                and not _is_ascii_letter(text[i])
-                and not _is_ascii_digit(text[i])
-            ):
-                i += 1
-            pieces.append(text[start:i])
-            continue
-
-        # 6. Whitespace / newline run
-        start = i
-        if _is_newline(ch):
-            while i < n and _is_newline(text[i]):
-                i += 1
-        else:
-            while i < n and _is_space(text[i]) and not _is_newline(text[i]):
-                i += 1
-        pieces.append(text[start:i])
-
+        # Unreachable: every character is a letter, number, whitespace, or symbol.
+        pieces.append(ch)
+        i += 1
     return pieces
 
 

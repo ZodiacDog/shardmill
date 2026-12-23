@@ -210,7 +210,21 @@ impl<'a> Parser<'a> {
                     _ => return Err(format!("invalid escape \\{}", esc as char)),
                 }
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                // Decode exactly one UTF-8 character from a bounded window. Validating the
+                // whole remainder of the file per character made loading large
+                // tokenizer.json files (e.g. GPT-2, 50k vocab entries) quadratic.
+                let width = match b {
+                    0x00..=0x7F => 1,
+                    0xC0..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF7 => 4,
+                    _ => return Err("invalid utf8 in string".to_string()),
+                };
+                let end = self.pos + width;
+                if end > self.bytes.len() {
+                    return Err("invalid utf8 in string".to_string());
+                }
+                let rest = std::str::from_utf8(&self.bytes[self.pos..end])
                     .map_err(|_| "invalid utf8 in string".to_string())?;
                 let ch = rest.chars().next().ok_or("eof in string")?;
                 out.push(ch);

@@ -18,6 +18,7 @@ pub mod readers;
 pub mod streaming;
 pub mod tokenizer;
 pub mod training;
+pub mod unicode_tables;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
