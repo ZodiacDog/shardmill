@@ -131,7 +131,22 @@ class ShardmillMapDataset:
         raise IndexError(index)
 
 
-class ShardmillIterableDataset:
+def _torch_iterable_base() -> Any:
+    """Return torch.utils.data.IterableDataset when torch is installed, else ``object``.
+
+    Recent PyTorch DataLoaders treat any dataset that is not an instance of
+    ``torch.utils.data.IterableDataset`` as map-style (requiring ``__len__``), so the
+    iterable adapter must inherit from it to support multi-worker loading.
+    """
+    try:
+        from torch.utils.data import IterableDataset  # type: ignore[import-not-found]
+
+        return IterableDataset
+    except ImportError:
+        return object
+
+
+class ShardmillIterableDataset(_torch_iterable_base()):  # type: ignore[misc]
     """PyTorch IterableDataset with DataLoader multi-worker & DDP rank shard partitioning."""
 
     def __init__(
@@ -294,8 +309,10 @@ def export_axolotl_dataset(
         "datasets": [
             {
                 "path": str(out_p),
+                # Axolotl passes ds_type to datasets.load_dataset as the builder
+                # name; JSON Lines files use the "json" builder.
                 "type": "pretokenized",
-                "ds_type": resolved_fmt,
+                "ds_type": "json" if resolved_fmt == "jsonl" else "parquet",
             }
         ],
     }

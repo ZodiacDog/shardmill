@@ -10,6 +10,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from shardmill import policy
 from shardmill.adapters import (
     DataCollatorForShardmill,
@@ -187,3 +189,86 @@ def test_admission_v2_gate_python() -> None:
     assert policy.admission_v2_gate(1, 0, 0, 1) == (policy.ADMIT_KEEP_NORMAL, policy.ROUTE_TRAIN_MAIN)
     assert policy.admission_v2_gate(0, 0, 0, 2) == (policy.ADMIT_DROP, policy.ROUTE_REJECT)
     assert policy.admission_v2_gate(1, 0, 1, 2) == (policy.ADMIT_DROP, policy.ROUTE_REJECT)
+
+
+def _build_adapter_shards(tmp_path: Path) -> tuple[Path, int]:
+    tok = BPETokenizer.builtin()
+    docs = [
+        f"Adapter integration document {i}: packed blocks keep document boundaries isolated "
+        f"and mask padding positions out of the training loss."
+        for i in range(40)
+    ]
+    seqs = [tok.encode(d, add_eos=True) for d in docs]
+    packed = pack_sequences(seqs, seq_len=64, strategy="obfd")
+    shard_dir = tmp_path / "adapter_shards"
+    write_flux_shards(packed.blocks, shard_dir, blocks_per_shard=4, compress=True)
+    return shard_dir, len(packed.blocks)
+
+
+def test_pytorch_adapters_with_real_torch(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from torch.utils.data import DataLoader
+
+    shard_dir, n_blocks = _build_adapter_shards(tmp_path)
+    ds = ShardmillMapDataset(shard_dir)
+    assert len(ds) == n_blocks
+    item = ds[0]
+    for key in ("input_ids", "labels", "attention_mask", "position_ids"):
+        assert isinstance(item[key], torch.Tensor)
+        assert item[key].dtype == torch.long
+        assert tuple(item[key].shape) == (64,)
+    assert isinstance(item["cu_seqlens"], torch.Tensor)
+
+    loader = DataLoader(ds, batch_size=8, shuffle=True, collate_fn=shardmill_collate_fn)
+    batch = next(iter(loader))
+    assert tuple(batch["input_ids"].shape) == (8, 64)
+    assert tuple(batch["labels"].shape) == (8, 64)
+    # Padded positions are ignored by the loss.
+    pad_positions = batch["attention_mask"] == 0
+    assert bool((batch["labels"][pad_positions] == -100).all())
+
+    # Iterable adapter must behave as a torch IterableDataset, including with workers.
+    assert isinstance(ShardmillIterableDataset(shard_dir), torch.utils.data.IterableDataset)
+    total = 0
+    for b in DataLoader(
+        ShardmillIterableDataset(shard_dir), batch_size=8, num_workers=2, collate_fn=shardmill_collate_fn
+    ):
+        total += int(b["input_ids"].shape[0])
+    assert total == n_blocks
+
+    # One real optimization step on a tiny causal LM.
+    model = torch.nn.Embedding(int(batch["input_ids"].max()) + 1, 16)
+    head = torch.nn.Linear(16, model.num_embeddings)
+    logits = head(model(batch["input_ids"]))
+    loss = torch.nn.functional.cross_entropy(
+        logits[:, :-1].reshape(-1, logits.shape[-1]), batch["labels"][:, 1:].reshape(-1), ignore_index=-100
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+
+
+def test_trl_dataset_and_collator_with_real_datasets(tmp_path: Path) -> None:
+    datasets = pytest.importorskip("datasets")
+    torch = pytest.importorskip("torch")
+    shard_dir, n_blocks = _build_adapter_shards(tmp_path)
+    ds = to_trl_dataset(shard_dir)
+    assert isinstance(ds, datasets.Dataset)
+    assert len(ds) == n_blocks
+    assert set(ds.column_names) == {"input_ids", "labels", "attention_mask", "position_ids"}
+    batch = DataCollatorForShardmill()([ds[0], ds[1]])
+    assert tuple(batch["input_ids"].shape) == (2, 64)
+    assert isinstance(batch["position_ids"], torch.Tensor)
+
+
+def test_axolotl_export_config_uses_loadable_builders(tmp_path: Path) -> None:
+    shard_dir, n_blocks = _build_adapter_shards(tmp_path)
+    info = export_axolotl_dataset(shard_dir, tmp_path / "axo.jsonl", fmt="jsonl")
+    entry = info["axolotl_config"]["datasets"][0]
+    # Axolotl passes ds_type to datasets.load_dataset; JSON Lines uses the "json" builder.
+    assert entry["ds_type"] == "json"
+    rows = [json.loads(line) for line in (tmp_path / "axo.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == n_blocks
+    assert {"input_ids", "labels", "attention_mask"} <= set(rows[0])
+    pytest.importorskip("pyarrow")
+    pq_info = export_axolotl_dataset(shard_dir, tmp_path / "axo.parquet", fmt="parquet")
+    assert pq_info["axolotl_config"]["datasets"][0]["ds_type"] == "parquet"
