@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
 // Contributor: Korg (AI assistant, Grok Bot)
 
-//! Input readers for JSONL, plain text, Gzip (.gz), and Common Crawl WARC/WET files.
+//! Input readers for JSONL, plain text, Gzip (.gz), Common Crawl WARC/WET, and Parquet files.
 
 use crate::json::{parse_json, JsonValue};
 use flate2::read::GzDecoder;
@@ -231,7 +231,7 @@ fn read_warc<R: BufRead>(mut reader: R, source: &str) -> Result<Vec<DocumentReco
     Ok(docs)
 }
 
-/// Read documents from a JSONL, TXT, Gzip, or Common Crawl WARC/WET file.
+/// Read documents from a JSONL, TXT, Gzip, Common Crawl WARC/WET, or Parquet file.
 pub fn read_documents<P: AsRef<Path>>(
     path: P,
     text_field: &str,
@@ -240,7 +240,15 @@ pub fn read_documents<P: AsRef<Path>>(
     let source = p.to_string_lossy().to_string();
     let fmt = detect_format(p);
     if fmt == "parquet" {
-        return Err("Parquet reading is supported via the Python CLI/library (pip install 'shardmill[parquet]')".to_string());
+        let docs = crate::parquet::read_parquet_documents(p, text_field, "id")?;
+        return Ok(docs
+            .into_iter()
+            .map(|d| DocumentRecord {
+                doc_id: d.doc_id.unwrap_or_else(|| format!("{source}:{}", d.row_index)),
+                text: d.text,
+                source: source.clone(),
+            })
+            .collect());
     }
     let is_gz = p
         .file_name()

@@ -19,7 +19,11 @@ name = "shardmill-rs"
 path = "src/main.rs"
 
 [dependencies]
+brotli = "9.1.6"
 flate2 = "1"
+lz4_flex = "0.14.2"
+snap = "1.1.2"
+zstd = "0.14.6"
 
 [profile.release]
 opt-level = 3

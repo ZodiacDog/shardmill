@@ -29,7 +29,7 @@ Commands:
   flux-read <shard_dir> [--hmac-key K]
   bench [--docs N] [--seq-len N] [--strategy S] [--workers N]
 
-Inputs: .jsonl, .jsonl.gz, .txt, .txt.gz, .warc, .warc.gz.";
+Inputs: .jsonl, .jsonl.gz, .txt, .txt.gz, .warc, .warc.gz, .parquet.";
 
 struct Args {
     positional: Vec<String>,

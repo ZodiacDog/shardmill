@@ -13,6 +13,7 @@ pub mod ffi;
 pub mod flux_shards;
 pub mod json;
 pub mod packing;
+pub mod parquet;
 pub mod policy;
 pub mod readers;
 pub mod streaming;
