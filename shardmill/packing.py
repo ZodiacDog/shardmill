@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from . import policy
 
@@ -419,7 +420,12 @@ def pack_sequences(
     prepared: list[tuple[int, list[int], int]] = []
 
     for doc_idx, seq in enumerate(sequences):
-        toks = [int(t) for t in seq]
+        # Fast path: a plain list of ints is copied with a slice. Other inputs
+        # (tuples, numpy arrays, numeric strings) keep the per-item int() conversion.
+        if type(seq) is list and (not seq or type(seq[0]) is int):
+            toks = seq[:]
+        else:
+            toks = [int(t) for t in seq]
         len_cls = policy.seq_len_class(len(toks), seq_len, min_tokens=min_tokens)
         action, _ = policy.pack_policy(
             len_cls,
@@ -494,3 +500,157 @@ def build_block_diagonal_mask(block: PackedBlock) -> list[list[int]]:
             for k in range(start, q + 1):
                 mask[q][k] = 1
     return mask
+
+# ---------------------------------------------------------------------------
+# Length-only bin assignment
+# ---------------------------------------------------------------------------
+
+_LENGTH_STRATEGIES = {
+    "optimized_best_fit_decreasing": 0,
+    "obfd": 0,
+    "best_fit_decreasing": 1,
+    "bfd": 1,
+    "first_fit_decreasing": 2,
+    "ffd": 2,
+}
+_NATIVE_PACK: Any = None
+
+
+def _native_pack_lib() -> Any:
+    """Load the shardmill Rust cdylib for length-only packing, or return None."""
+    global _NATIVE_PACK
+    if _NATIVE_PACK is not None:
+        return _NATIVE_PACK or None
+    import ctypes
+    import sys
+
+    names = {"darwin": "libshardmill.dylib", "win32": "shardmill.dll"}
+    lib_name = names.get(sys.platform, "libshardmill.so")
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.environ.get("SHARDMILL_NATIVE_LIB", ""),
+        os.path.join(here, "_native", lib_name),
+        os.path.join(os.path.dirname(here), "rust", "target", "release", lib_name),
+    ]
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            lib = ctypes.CDLL(path)
+            fn = lib.shardmill_pack_lengths
+        except (OSError, AttributeError):
+            continue
+        fn.restype = ctypes.c_int32
+        fn.argtypes = (
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_size_t),
+        )
+        _NATIVE_PACK = lib
+        return lib
+    _NATIVE_PACK = False
+    return None
+
+
+def _pack_lengths_python(lengths: list[int], seq_len: int, code: int) -> list[list[int]]:
+    order = sorted((i for i in range(len(lengths)) if lengths[i] > 0), key=lambda i: (-lengths[i], i))
+    bins: list[list[int]] = []
+    if code in (0, 1):
+        index = _RemainingCapacityIndex(seq_len)
+        for i in order:
+            n = lengths[i]
+            hit = index.pop_min_ge(n)
+            if hit is not None:
+                old_rem, b = hit
+                bins[b].append(i)
+                index.push(old_rem - n, b)
+            else:
+                b = len(bins)
+                bins.append([i])
+                index.push(seq_len - n, b)
+        return bins
+    used: list[int] = []
+    for i in order:
+        n = lengths[i]
+        for b in range(len(bins)):
+            if seq_len - used[b] >= n:
+                bins[b].append(i)
+                used[b] += n
+                break
+        else:
+            bins.append([i])
+            used.append(n)
+    return bins
+
+
+def pack_lengths(
+    lengths: Sequence[int],
+    seq_len: int = 2048,
+    strategy: str = "obfd",
+    *,
+    backend: str = "auto",
+) -> list[list[int]]:
+    """Assign sequences to fixed-capacity bins using only their integer lengths.
+
+    This does the same work as dedicated length-only packers: it returns one list
+    of input indices per bin and builds no token, mask, or boundary arrays.
+    Strategies: obfd, bfd, ffd (aliases accepted). Lengths above ``seq_len``
+    raise ValueError; zero-length items are skipped.
+
+    ``backend="auto"`` uses the Rust core through ctypes when its shared library
+    is available (``SHARDMILL_NATIVE_LIB``, ``shardmill/_native/``, or
+    ``rust/target/release/``) and falls back to pure Python otherwise.
+    ``backend="python"`` forces pure Python; ``backend="rust"`` requires Rust.
+    Both backends return identical bin assignments.
+    """
+    if seq_len <= 0:
+        raise ValueError("seq_len must be > 0")
+    code = _LENGTH_STRATEGIES.get(strategy)
+    if code is None:
+        raise ValueError(f"pack_lengths supports obfd, bfd, and ffd, not {strategy!r}")
+    if backend not in ("auto", "python", "rust"):
+        raise ValueError("backend must be 'auto', 'python', or 'rust'")
+    import array
+
+    try:
+        src = array.array("I", lengths)
+    except (TypeError, OverflowError):
+        lens = [int(n) for n in lengths]
+        for i, n in enumerate(lens):
+            if n < 0:
+                raise ValueError(f"negative length at index {i}") from None
+        src = array.array("I", lens)
+    if src and max(src) > seq_len:
+        for i, n in enumerate(src):
+            if n > seq_len:
+                raise ValueError(f"length {n} at index {i} exceeds seq_len {seq_len}")
+    n = len(src)
+    lib = None if backend == "python" else _native_pack_lib()
+    if lib is None and backend == "rust":
+        raise RuntimeError("shardmill Rust shared library not found")
+    if lib is None or n == 0:
+        return _pack_lengths_python(src.tolist(), seq_len, code) if n else []
+    import ctypes
+
+    out = array.array("I", bytes(4 * n))
+    count = ctypes.c_size_t(0)
+    u32p = ctypes.POINTER(ctypes.c_uint32)
+    rc = lib.shardmill_pack_lengths(
+        ctypes.cast(src.buffer_info()[0], u32p),
+        n,
+        seq_len,
+        code,
+        ctypes.cast(out.buffer_info()[0], u32p),
+        ctypes.byref(count),
+    )
+    if rc != 0:
+        raise RuntimeError(f"shardmill_pack_lengths failed with status {rc}")
+    bins: list[list[int]] = [[] for _ in range(count.value)]
+    appenders = [x.append for x in bins]
+    for i, b in enumerate(out):
+        if b != 0xFFFFFFFF:
+            appenders[b](i)
+    return bins

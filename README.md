@@ -137,6 +137,28 @@ cargo build --release --manifest-path rust/Cargo.toml
 These are synthetic-corpus measurements on one machine; real data and hardware
 will give different numbers.
 
+### v0.2.0 head-to-head (corrected)
+
+Measured Dec 23, 2026 by `benchmarks/bench_head_to_head.py` on 5,850 documents
+built from 31 public-domain Project Gutenberg books (5,000 original, plus 400
+injected exact duplicates, 250 near duplicates, and 200 boilerplate documents),
+`seq_len = 2048`, CPU-only host with 8 logical CPUs. Full tables are in
+[benchmarks/RESULTS.md](benchmarks/RESULTS.md). These replace the earlier
+synthetic-corpus head-to-head numbers.
+
+| Comparison | Result |
+| --- | --- |
+| Length-only packing, `simple_tokenize` lengths (obfd) | SeqPacker 0.1.3: 0.841 ms; shardmill `pack_lengths` from Python (Rust core): 1.490 ms; pure Python: 32.307 ms; all give 1,026 blocks |
+| Length-only packing, GPT-2 lengths (obfd) | SeqPacker 0.1.3: 0.868 ms; shardmill `pack_lengths` from Python (Rust core): 1.524 ms; pure Python: 31.570 ms; all give 1,165 blocks |
+| Full packed blocks, shardmill Python obfd | 191.486 ms (`simple_tokenize`), 192.002 ms (GPT-2), 96.07% and 96.11% utilization |
+| Gopher-style filtering | shardmill Python `gopher`: 2,667.90 ms; datatrove 0.10.1: 19,504.13 ms; decisions agree on 77.47% of documents because of different word splitting |
+| Deduplication | shardmill-rs exact + near: 877.13 ms, kept 5,024; shardmill Python: 27,256.41 ms; Dolma 1.0.8 exact only: 5,251.15 ms, 597 tagged; datatrove 0.10.1 exact only: 502.38 ms, 597 removed |
+| NeMo Curator 1.4.0 on CPU | word-count filter pipeline: 9,484.47 ms including Ray startup; its deduplication needs cuDF/GPU and was not run |
+
+SeqPacker is faster than shardmill's Python-callable length-only packing.
+Dolma and datatrove deduplicate exactly only, while shardmill also removes
+near duplicates, so those dedup timings are not equal-work comparisons.
+
 ## Command overview
 
 | Command | Python | Rust | Purpose |

@@ -13,3 +13,6 @@ rust/target/
 
 # OS
 .DS_Store
+
+# datatrove local executor logs
+logs/

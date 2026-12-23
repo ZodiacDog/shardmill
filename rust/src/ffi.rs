@@ -68,6 +68,59 @@ pub extern "C" fn shardmill_admission_v2_gate(
     pack_pair(a, r)
 }
 
+
+
+/// Length-only bin assignment.
+///
+/// "strategy": 0 = obfd, 1 = bfd, 2 = ffd. On success writes the bin index of
+/// every input item to "out_bin" (items of length 0 get "u32::MAX"), writes the
+/// number of bins to "out_bins_count", and returns 0. Returns -1 for invalid
+/// arguments or unsupported input, and -2 for a null pointer.
+///
+/// # Safety
+/// "lengths" must point to "n" readable "u32" values, "out_bin" to "n" writable
+/// "u32" values, and "out_bins_count" to one writable "usize".
+#[no_mangle]
+pub unsafe extern "C" fn shardmill_pack_lengths(
+    lengths: *const u32,
+    n: usize,
+    seq_len: usize,
+    strategy: i32,
+    out_bin: *mut u32,
+    out_bins_count: *mut usize,
+) -> i32 {
+    use crate::packing::{pack_lengths, Strategy};
+    if out_bins_count.is_null() || (n > 0 && (lengths.is_null() || out_bin.is_null())) {
+        return -2;
+    }
+    let strat = match strategy {
+        0 => Strategy::OptimizedBestFitDecreasing,
+        1 => Strategy::BestFitDecreasing,
+        2 => Strategy::FirstFitDecreasing,
+        _ => return -1,
+    };
+    let lens: Vec<usize> = if n == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(lengths, n).iter().map(|&v| v as usize).collect()
+    };
+    let bins = match pack_lengths(&lens, seq_len, strat) {
+        Ok(b) => b,
+        Err(_) => return -1,
+    };
+    if n > 0 {
+        let out = std::slice::from_raw_parts_mut(out_bin, n);
+        out.fill(u32::MAX);
+        for (b, members) in bins.iter().enumerate() {
+            for &i in members {
+                out[i] = b as u32;
+            }
+        }
+    }
+    *out_bins_count = bins.len();
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

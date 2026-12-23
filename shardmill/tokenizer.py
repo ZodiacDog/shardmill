@@ -13,9 +13,9 @@ from __future__ import annotations
 import json
 import os
 import unicodedata
-from functools import lru_cache
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from functools import cache
 from pathlib import Path
 from typing import Protocol
 
@@ -55,7 +55,7 @@ _BYTE_ENCODER: dict[int, str] = bytes_to_unicode()
 _BYTE_DECODER: dict[str, int] = {v: k for k, v in _BYTE_ENCODER.items()}
 
 
-@lru_cache(maxsize=None)
+@cache
 def _unicode_category(ch: str) -> str:
     return unicodedata.category(ch)
 

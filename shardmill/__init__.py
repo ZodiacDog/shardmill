@@ -71,6 +71,7 @@ from .packing import (
     PackingResult,
     PackingStats,
     build_block_diagonal_mask,
+    pack_lengths,
     pack_sequences,
     simple_tokenize,
 )
@@ -171,6 +172,7 @@ __all__ = [
     "minhash_signature",
     "mix_datasets",
     "normalize_text",
+    "pack_lengths",
     "pack_sequences",
     "policy",
     "pretokenize",

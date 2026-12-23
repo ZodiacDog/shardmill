@@ -143,7 +143,7 @@ def test_rust_parquet_rejects_non_parquet_file(tmp_path: Path) -> None:
     path = tmp_path / "fake.parquet"
     path.write_bytes(b"not a parquet file at all")
     proc = subprocess.run(
-        [str(RUST_BIN), "curate", str(path)], capture_output=True, text=True, timeout=60
+        [str(RUST_BIN), "curate", str(path)], capture_output=True, text=True, timeout=60, check=False
     )
     assert proc.returncode != 0
     assert "Parquet" in proc.stderr

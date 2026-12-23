@@ -179,7 +179,7 @@ class BoundedStreamingDedup:
             keys = [tuple(int(x) for x in k) for k in bkeys]
             self._entries[int(doc_id)] = (
                 tuple(int(x) for x in sig),
-                set(int(x) for x in shingles) if shingles is not None else None,
+                {int(x) for x in shingles} if shingles is not None else None,
                 keys,
             )
             for b, key in enumerate(keys):

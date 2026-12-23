@@ -162,74 +162,62 @@ fn round4(x: f64) -> f64 {
     format!("{:.4}", x).parse().unwrap_or(x)
 }
 
-/// Segment tree over remaining capacities [0..=seq_len] for O(log L) Best-Fit lookup.
+/// Index of remaining bin capacities for O(1)-amortized Best-Fit lookup.
+///
+/// One bit per capacity records whether any open bin has that remaining
+/// capacity, so the tightest fit >= need is found by scanning 64-bit words
+/// from `need` upward. Each capacity keeps its open bins in FIFO order, so
+/// ties go to the earliest bin and results are deterministic.
 struct RemainingCapacityIndex {
-    size: usize,
     seq_len: usize,
-    tree: Vec<u8>,
+    bits: Vec<u64>,
     buckets: Vec<VecDeque<usize>>,
 }
 
 impl RemainingCapacityIndex {
     fn new(seq_len: usize) -> Self {
-        let mut size = 1usize;
-        while size <= seq_len {
-            size <<= 1;
-        }
         Self {
-            size,
             seq_len,
-            tree: vec![0u8; 2 * size],
+            bits: vec![0u64; seq_len / 64 + 1],
             buckets: vec![VecDeque::new(); seq_len + 1],
         }
     }
 
-    fn set_leaf(&mut self, cap: usize, non_empty: u8) {
-        let mut idx = self.size + cap;
-        if self.tree[idx] == non_empty {
-            return;
-        }
-        self.tree[idx] = non_empty;
-        idx >>= 1;
-        while idx > 0 {
-            self.tree[idx] = self.tree[idx << 1] | self.tree[(idx << 1) | 1];
-            idx >>= 1;
-        }
-    }
-
     fn push(&mut self, cap: usize, bin_idx: usize) {
-        if cap == 0 {
+        if cap == 0 || cap > self.seq_len {
             return;
         }
-        let was_empty = self.buckets[cap].is_empty();
-        self.buckets[cap].push_back(bin_idx);
-        if was_empty {
-            self.set_leaf(cap, 1);
+        let q = &mut self.buckets[cap];
+        q.push_back(bin_idx);
+        if q.len() == 1 {
+            self.bits[cap / 64] |= 1u64 << (cap % 64);
         }
-    }
-
-    fn find_first_ge(&self, node: usize, lo: usize, hi: usize, need: usize) -> Option<usize> {
-        if hi < need || self.tree[node] == 0 {
-            return None;
-        }
-        if lo == hi {
-            return if lo <= self.seq_len { Some(lo) } else { None };
-        }
-        let mid = (lo + hi) >> 1;
-        if let Some(left) = self.find_first_ge(node << 1, lo, mid, need) {
-            return Some(left);
-        }
-        self.find_first_ge((node << 1) | 1, mid + 1, hi, need)
     }
 
     fn pop_min_ge(&mut self, need: usize) -> Option<(usize, usize)> {
-        if need > self.seq_len || self.tree[1] == 0 {
+        if need > self.seq_len {
             return None;
         }
-        let cap = self.find_first_ge(1, 0, self.size - 1, need)?;
-        let bin_idx = self.buckets[cap].pop_front()?;
-        if self.buckets[cap].is_empty() {
-            self.set_leaf(cap, 0);
+        let need = need.max(1);
+        let mut w = need / 64;
+        let mut word = self.bits[w] & (!0u64 << (need % 64));
+        let cap = loop {
+            if word != 0 {
+                break w * 64 + word.trailing_zeros() as usize;
+            }
+            w += 1;
+            if w >= self.bits.len() {
+                return None;
+            }
+            word = self.bits[w];
+        };
+        if cap > self.seq_len {
+            return None;
+        }
+        let q = &mut self.buckets[cap];
+        let bin_idx = q.pop_front()?;
+        if q.is_empty() {
+            self.bits[cap / 64] &= !(1u64 << (cap % 64));
         }
         Some((cap, bin_idx))
     }
@@ -609,6 +597,139 @@ pub fn build_block_diagonal_mask(block: &PackedBlock) -> Vec<Vec<u8>> {
         }
     }
     mask
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Length-only bin assignment (same work as dedicated length packers)
+// ---------------------------------------------------------------------------
+
+/// Segment tree over bins in creation order storing the maximum remaining
+/// capacity in each range, so the earliest bin that fits is found in O(log N).
+struct FirstFitIndex {
+    size: usize,
+    tree: Vec<usize>,
+}
+
+impl FirstFitIndex {
+    fn new() -> Self {
+        Self { size: 1, tree: vec![0; 2] }
+    }
+
+    fn grow(&mut self) {
+        // Double the tree when the number of bins exceeds the leaf count.
+        let bins = self.size;
+        let mut leaves: Vec<usize> = (0..bins).map(|i| self.tree[bins + i]).collect();
+        self.size *= 2;
+        leaves.resize(self.size, 0);
+        self.tree = vec![0; 2 * self.size];
+        for (i, v) in leaves.into_iter().enumerate() {
+            self.tree[self.size + i] = v;
+        }
+        for i in (1..self.size).rev() {
+            self.tree[i] = self.tree[2 * i].max(self.tree[2 * i + 1]);
+        }
+    }
+
+    fn set(&mut self, bin_idx: usize, rem: usize) {
+        while bin_idx >= self.size {
+            self.grow();
+        }
+        let mut idx = self.size + bin_idx;
+        self.tree[idx] = rem;
+        idx >>= 1;
+        while idx > 0 {
+            self.tree[idx] = self.tree[2 * idx].max(self.tree[2 * idx + 1]);
+            idx >>= 1;
+        }
+    }
+
+    fn first_ge(&self, need: usize) -> Option<usize> {
+        if self.tree[1] < need {
+            return None;
+        }
+        let mut node = 1;
+        while node < self.size {
+            node = if self.tree[2 * node] >= need { 2 * node } else { 2 * node + 1 };
+        }
+        Some(node - self.size)
+    }
+}
+
+/// Assign sequences to fixed-capacity bins using only their lengths.
+///
+/// Returns one bin (a list of input indices) per packed block. Supported
+/// strategies: `obfd` (optimized best-fit decreasing), `bfd` (best-fit
+/// decreasing) and `ffd` (first-fit decreasing). Lengths above `seq_len`
+/// are rejected; zero-length items are skipped.
+/// `obfd` and `bfd` both use the same best-fit rule (tightest remaining
+/// capacity, earliest bin on ties), matching `pack_sequences`.
+pub fn pack_lengths(
+    lengths: &[usize],
+    seq_len: usize,
+    strategy: Strategy,
+) -> Result<Vec<Vec<usize>>, String> {
+    if seq_len == 0 {
+        return Err("seq_len must be > 0".to_string());
+    }
+    if let Some((i, n)) = lengths.iter().enumerate().find(|(_, n)| **n > seq_len) {
+        return Err(format!("length {} at index {} exceeds seq_len {}", n, i, seq_len));
+    }
+    let mut order: Vec<usize> = (0..lengths.len()).filter(|&i| lengths[i] > 0).collect();
+    let decreasing = !matches!(strategy, Strategy::GreedyFit | Strategy::BestFitOnline);
+    if decreasing {
+        order.sort_by(|&a, &b| lengths[b].cmp(&lengths[a]).then_with(|| a.cmp(&b)));
+    }
+    let mut bins: Vec<Vec<usize>> = Vec::new();
+    let mut remaining: Vec<usize> = Vec::new();
+    match strategy {
+        Strategy::OptimizedBestFitDecreasing
+        | Strategy::BestFitDecreasing
+        | Strategy::BestFitOnline => {
+            let mut index = RemainingCapacityIndex::new(seq_len);
+            for i in order {
+                let n = lengths[i];
+                if let Some((old_rem, b)) = index.pop_min_ge(n) {
+                    bins[b].push(i);
+                    let new_rem = old_rem - n;
+                    if new_rem > 0 {
+                        index.push(new_rem, b);
+                    }
+                } else {
+                    let b = bins.len();
+                    bins.push(vec![i]);
+                    let rem = seq_len - n;
+                    if rem > 0 {
+                        index.push(rem, b);
+                    }
+                }
+            }
+        }
+        Strategy::FirstFitDecreasing | Strategy::GreedyFit => {
+            let mut index = FirstFitIndex::new();
+            for i in order {
+                let n = lengths[i];
+                match index.first_ge(n) {
+                    Some(b) => {
+                        bins[b].push(i);
+                        remaining[b] -= n;
+                        index.set(b, remaining[b]);
+                    }
+                    None => {
+                        let b = bins.len();
+                        bins.push(vec![i]);
+                        remaining.push(seq_len - n);
+                        index.set(b, seq_len - n);
+                    }
+                }
+            }
+        }
+        Strategy::WorstFit | Strategy::Spfhp => {
+            return Err("pack_lengths supports obfd, bfd, bf, ffd, and greedy".to_string());
+        }
+    }
+    Ok(bins)
 }
 
 #[cfg(test)]

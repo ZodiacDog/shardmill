@@ -69,41 +69,95 @@ Packed blocks (seq_len 2048): 155. JSONL of the same blocks: 3,940,750 bytes; gz
 
 These numbers come from a synthetic corpus on one machine. Real corpora, tokenizers, and hardware will give different throughput and reduction figures.
 
-
 ---
 
-## v0.2.0 Head-to-Head Benchmark (Dec 23, 2026)
+## v0.2.0 head-to-head benchmark (corrected, Dec 23, 2026)
 
-Measured by \`benchmarks/bench_head_to_head.py\` on the exact same 5,000-document mixed-quality corpus (794,635 tokens, \`seq_len = 2048\`, seed 42, containing 10% exact duplicates, 8% near duplicates, and 7% boilerplate/noise).
+Measured by `benchmarks/bench_head_to_head.py` on a CPU-only host (8 logical CPUs, 15 GiB RAM, Linux 6.12.115+ x86_64, Python 3.12.16). Raw output: `benchmarks/head_to_head_results.json`.
 
-- **Host:** Linux 6.12.115+ x86_64, 8 logical CPUs, 15 GiB RAM, **CPU-only (no NVIDIA GPU / CUDA)**
-- **Tools run:** \`shardmill 0.2.0\` (Python + \`shardmill-rs\` Rust CLI), \`SeqPacker 0.1.3\`, \`datatrove 0.11.0\`, \`Dolma 1.2.1\`
-- **NeMo Curator:** **Not run.** This host has no NVIDIA GPU / CUDA / RAPIDS cuDF runtime, which NeMo Curator's core GPU-accelerated curation and fuzzy deduplication pipelines require.
+This replaces the earlier v0.2.0 head-to-head table, which used a small synthetic corpus built from repeated template sentences and compared unequal work in places. Earlier numbers from that synthetic run are withdrawn.
 
-### Sequence packing (5,000 sequences, 794,635 tokens, seq_len=2048)
+**Corpus:** paragraphs from 31 public-domain Project Gutenberg books, grouped into documents of about 220 words: 5,850 documents (5,000 original, 400 injected exact duplicates, 250 injected near duplicates, 200 boilerplate/noise). Corpus SHA-256 `ce88ad2eceb5871fcbe4ba65e09e25ba2b682c45a5dd1dc17e9c2124f18ad3aa`. `seq_len = 2048`.
 
-| Tool | Time (ms) | Seqs/sec | Packed blocks | Utilization | Notes |
-| --- | ---: | ---: | ---: | ---: | --- |
-| shardmill 0.2.0 (Python, \`obfd\`) | 119.83 | 41,726 | 389 | 99.7443% | Materializes full tokens, \`doc_ids\`, \`cu_seqlens\`, \`loss_mask\`, boundaries |
-| shardmill 0.2.0 (Python, \`spfhp\`) | 184.27 | 27,134 | 389 | 99.7443% | Materializes full tokens, \`doc_ids\`, \`cu_seqlens\`, \`loss_mask\`, boundaries |
-| shardmill-rs 0.2.0 (Rust CLI, \`obfd\`) | 327.11 | 15,286 | 389 | 99.7443% | End-to-end process: JSONL read + tokenize + pack + boundary metadata |
-| shardmill-rs 0.2.0 (Rust CLI, \`spfhp\`) | 319.64 | 15,643 | 389 | 99.7443% | End-to-end process: JSONL read + tokenize + pack + boundary metadata |
-| SeqPacker 0.1.3 (Rust/PyO3, \`obfd\`) | 91.65 | 54,557 | 389 | 99.7443% | Integer lengths only (no token/mask/boundary array materialization) |
-| SeqPacker 0.1.3 (Rust/PyO3, \`ffd\`) | 0.54 | 9,242,708 | 389 | 99.7443% | Integer lengths only (no token/mask/boundary array materialization) |
+**Compared versions:** SeqPacker 0.1.3, datatrove 0.10.1, Dolma 1.0.8, NeMo Curator 1.4.0.
 
-### Curation & quality filtering (5,000 documents)
+**Timing:** median of repeated runs after one warm-up (packing rows against SeqPacker: median of 9). Leftover Ray processes from earlier NeMo Curator attempts were stopped before the final run. Python stages are timed in process; CLI tools include process start and file I/O, as labeled.
 
-| Tool | Time (ms) | Docs/sec | Kept | Notes |
-| --- | ---: | ---: | ---: | --- |
-| shardmill-rs 0.2.0 (Rust CLI, default) | 518.49 | 9,643 | 4,568 | End-to-end process: JSONL read + curate + SCRAWL gate (**16.0x vs datatrove**) |
-| shardmill 0.2.0 (Python, default) | 771.34 | 6,482 | 4,568 | Boilerplate trim + quality score + SCRAWL gate (**10.7x vs datatrove**) |
-| shardmill 0.2.0 (Python, \`gopher\` preset) | 1,124.56 | 4,446 | 4,568 | Default curation + Gopher heuristic rules (**7.4x vs datatrove**) |
-| datatrove 0.11.0 (\`GopherQualityFilter\`) | 8,272.45 | 604 | 110 | In-memory single-process loop using spaCy \`en\` word tokenizer |
+### Sequence packing: shardmill `simple_tokenize`
 
-### Deduplication (5,000 documents)
+5,850 sequences, 2,018,598 tokens; length-only rows use 5,852 items after splitting sequences longer than `seq_len`, the same lengths for every length-only packer.
 
-| Tool | Time (ms) | Docs/sec | Kept | Removed | Notes |
-| --- | ---: | ---: | ---: | ---: | --- |
-| shardmill-rs 0.2.0 (Rust CLI, exact+MinHash LSH) | 568.87 | 8,789 | 423 | 4,577 | exact=509 + near=4,068; includes JSONL I/O (**1.18x faster than Dolma exact-only**) |
-| Dolma 1.2.1 (Rust CLI, exact bloom dedupe) | 673.40 | 7,425 | tagged | exact-only | End-to-end process: \`.jsonl.gz\` read + Rust bloom filter + attribute write |
-| shardmill 0.2.0 (Python, exact+MinHash LSH) | 7,259.15 | 689 | 423 | 4,577 | exact=509 + near=4,068 (identical result to Rust) |
+| Tool | Work measured | Median ms | Blocks | Utilization |
+| --- | --- | ---: | ---: | ---: |
+| shardmill Python, full packed blocks, obfd | bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries | 191.486 | 1,026 | 96.07% |
+| shardmill Python, full packed blocks, ffd | bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries | 357.355 | 1,026 | 96.07% |
+| shardmill Python, full packed blocks, bfd | bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries | 346.630 | 1,026 | 96.07% |
+| shardmill pack_lengths (Rust core via ctypes), obfd | bin assignment from integer lengths only | 1.490 | 1,026 | n/a |
+| shardmill pack_lengths (Rust core via ctypes), bfd | bin assignment from integer lengths only | 1.429 | 1,026 | n/a |
+| shardmill pack_lengths (Rust core via ctypes), ffd | bin assignment from integer lengths only | 1.333 | 1,026 | n/a |
+| shardmill pack_lengths (pure Python), obfd | bin assignment from integer lengths only | 32.307 | 1,026 | n/a |
+| shardmill pack_lengths (pure Python), bfd | bin assignment from integer lengths only | 32.328 | 1,026 | n/a |
+| shardmill pack_lengths (pure Python), ffd | bin assignment from integer lengths only | 81.006 | 1,026 | n/a |
+| shardmill Rust core only (native call), obfd | bin assignment from integer lengths; writes one bin id per item, no Python grouping | 0.528 | 1,026 | n/a |
+| shardmill Rust core only (native call), bfd | bin assignment from integer lengths; writes one bin id per item, no Python grouping | 0.502 | 1,026 | n/a |
+| shardmill Rust core only (native call), ffd | bin assignment from integer lengths; writes one bin id per item, no Python grouping | 0.494 | 1,026 | n/a |
+| SeqPacker 0.1.3 (Rust/PyO3), obfd | bin assignment from integer lengths only | 0.841 | 1,026 | n/a |
+| SeqPacker 0.1.3 (Rust/PyO3), ffd | bin assignment from integer lengths only | 0.691 | 1,026 | n/a |
+| SeqPacker 0.1.3 (Rust/PyO3), bfd | bin assignment from integer lengths only | 0.815 | 1,026 | n/a |
+| shardmill-rs CLI end-to-end, obfd | process start + JSONL read + tokenize + full packed-block stats | 211.965 | 1,026 | 96.07% |
+| shardmill-rs CLI end-to-end, ffd | process start + JSONL read + tokenize + full packed-block stats | 212.874 | 1,026 | 96.07% |
+
+### Sequence packing: GPT-2 BPE (with EOS, as the CLI adds it)
+
+5,850 sequences, 2,293,000 tokens; length-only rows use 5,854 items after splitting sequences longer than `seq_len`, the same lengths for every length-only packer.
+
+| Tool | Work measured | Median ms | Blocks | Utilization |
+| --- | --- | ---: | ---: | ---: |
+| shardmill Python, full packed blocks, obfd | bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries | 192.002 | 1,165 | 96.11% |
+| shardmill Python, full packed blocks, ffd | bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries | 373.311 | 1,165 | 96.11% |
+| shardmill Python, full packed blocks, bfd | bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries | 382.877 | 1,165 | 96.11% |
+| shardmill pack_lengths (Rust core via ctypes), obfd | bin assignment from integer lengths only | 1.524 | 1,165 | n/a |
+| shardmill pack_lengths (Rust core via ctypes), bfd | bin assignment from integer lengths only | 1.472 | 1,165 | n/a |
+| shardmill pack_lengths (Rust core via ctypes), ffd | bin assignment from integer lengths only | 1.466 | 1,165 | n/a |
+| shardmill pack_lengths (pure Python), obfd | bin assignment from integer lengths only | 31.570 | 1,165 | n/a |
+| shardmill pack_lengths (pure Python), bfd | bin assignment from integer lengths only | 31.584 | 1,165 | n/a |
+| shardmill pack_lengths (pure Python), ffd | bin assignment from integer lengths only | 93.671 | 1,165 | n/a |
+| shardmill Rust core only (native call), obfd | bin assignment from integer lengths; writes one bin id per item, no Python grouping | 0.558 | 1,165 | n/a |
+| shardmill Rust core only (native call), bfd | bin assignment from integer lengths; writes one bin id per item, no Python grouping | 0.520 | 1,165 | n/a |
+| shardmill Rust core only (native call), ffd | bin assignment from integer lengths; writes one bin id per item, no Python grouping | 0.518 | 1,165 | n/a |
+| SeqPacker 0.1.3 (Rust/PyO3), obfd | bin assignment from integer lengths only | 0.868 | 1,165 | n/a |
+| SeqPacker 0.1.3 (Rust/PyO3), ffd | bin assignment from integer lengths only | 0.718 | 1,165 | n/a |
+| SeqPacker 0.1.3 (Rust/PyO3), bfd | bin assignment from integer lengths only | 0.877 | 1,165 | n/a |
+| shardmill-rs CLI end-to-end, obfd | process start + JSONL read + tokenize + full packed-block stats | 2859.800 | 1,165 | 96.11% |
+| shardmill-rs CLI end-to-end, ffd | process start + JSONL read + tokenize + full packed-block stats | 2797.464 | 1,165 | 96.11% |
+
+Length-only bin assignment is the equal-work comparison with SeqPacker. Called from Python, `shardmill.pack_lengths` (Rust core through ctypes) is slower than SeqPacker, mostly because it converts the input and groups the result into Python lists of bins. The native call alone, which writes one bin id per item and does no Python grouping, is faster than SeqPacker's Python call, but it does less output work, so it is not an equal-work win. All length-only rows produced the same block counts.
+
+### Quality filtering
+
+| Tool | Median ms | Docs/sec | Kept |
+| --- | ---: | ---: | ---: |
+| shardmill Python, default preset | 1,668.60 | 3,505.9 | 5,650 |
+| shardmill Python, gopher preset | 2,667.90 | 2,192.7 | 5,626 |
+| shardmill-rs CLI end-to-end, default preset | 685.42 | 8,534.9 | 5,650 |
+| datatrove 0.10.1 GopherQualityFilter | 19,504.13 | 299.9 | 4,332 |
+
+shardmill's `gopher` preset and datatrove's `GopherQualityFilter` agree on 77.47% of documents. Most of the disagreement is datatrove dropping 1,302 documents as `gopher_below_alpha_threshold`: its spaCy word splitter counts curly quotes and punctuation as separate tokens, which pushes dialogue-heavy literary text under the 80% alphabetic-word rule. shardmill's word regex does not count those marks as words. So the kept counts are not directly comparable; the timings compare each tool's own Gopher-style filtering.
+
+### Deduplication
+
+| Tool | Median ms | Docs/sec | Result |
+| --- | ---: | ---: | --- |
+| shardmill Python, exact + MinHash LSH near dedup | 27,256.41 | 214.6 | kept 5,024 (592 exact + 234 near) |
+| shardmill-rs CLI end-to-end, exact + MinHash LSH near dedup | 877.13 | 6,669.4 | kept 5,024 (592 exact + 234 near) |
+| Dolma 1.0.8 CLI, exact document bloom dedupe (tags only) | 5,251.15 | 1,114.0 | tagged 597 exact duplicates |
+| datatrove 0.10.1 exact dedup (3 local stages, disk) | 502.38 | 11,644.6 | kept 5,253, removed 597 |
+
+Dolma and datatrove do exact document deduplication only; both removed the same 597 later exact copies. shardmill does exact plus MinHash LSH near deduplication, so it removes more (826) and does more work; its speed is not an equal-work comparison with exact-only tools. Of shardmill's 826 removals, 826 were verified as exact or near duplicates (word-trigram Jaccard >= 0.80) of the kept representative of their cluster, and 0 were not. 629 of 650 injected duplicates ended up in a cluster with their source. shardmill keeps the first document of each cluster, so a removed document labeled `original` can be the source whose injected copy came first; that is why removals are verified against the kept representative rather than by label.
+
+### NeMo Curator on CPU
+
+- NeMo Curator CPU pipeline (Xenna/Ray): JSONL read + WordCountFilter(min_words=50) + JSONL write: median wall time 9,484.47 ms, kept 5,650. This includes process start and Ray startup, and the filter (word count >= 50) is not the same rule as shardmill's default preset, although both kept 5,650.
+- Exact dedup: not run: ModuleNotFoundError: No module named 'cudf'. NeMo Curator's deduplication needs RAPIDS cuDF and a GPU, which this host does not have.
+
+These are single-machine measurements on one public-domain corpus. Other corpora, tokenizers, and hardware will give different numbers.

@@ -1,0 +1,376 @@
+{
+  "host": {
+    "platform": "Linux-6.12.115+-x86_64-with-glibc2.41",
+    "python": "3.12.16",
+    "cpu_count": 8,
+    "gpu": "none (CPU-only host)"
+  },
+  "versions": {
+    "seqpacker": "0.1.3",
+    "datatrove": "0.10.1",
+    "dolma": "1.0.8",
+    "nemo-curator": "1.4.0",
+    "spacy": "3.8.21"
+  },
+  "corpus": {
+    "source": "Project Gutenberg public-domain books: pg11.txt, pg16.txt, pg33.txt, pg35.txt, pg36.txt, pg43.txt, pg45.txt, pg55.txt, pg74.txt, pg76.txt, pg84.txt, pg98.txt, pg120.txt, pg135.txt, pg158.txt, pg161.txt, pg174.txt, pg219.txt, pg236.txt, pg345.txt, pg1184.txt, pg1232.txt, pg1260.txt, pg1342.txt, pg1400.txt, pg1661.txt, pg1952.txt, pg2554.txt, pg2591.txt, pg2701.txt, pg5200.txt",
+    "documents": 5850,
+    "label_counts": {
+      "original": 5000,
+      "exact_dup": 400,
+      "noise": 200,
+      "near_dup": 250
+    },
+    "sha256": "ce88ad2eceb5871fcbe4ba65e09e25ba2b682c45a5dd1dc17e9c2124f18ad3aa",
+    "seq_len": 2048
+  },
+  "packing": {
+    "tokenizers": {
+      "simple_tokenize": {
+        "sequences": 5850,
+        "tokens": 2018598,
+        "min_len": 21,
+        "median_len": 325.0,
+        "max_len": 2048,
+        "longer_than_seq_len": 2,
+        "length_only_items_after_split": 5852,
+        "rows": [
+          {
+            "tool": "shardmill Python, full packed blocks, obfd",
+            "work": "bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries",
+            "median_ms": 191.486,
+            "bins": 1026,
+            "utilization_pct": 96.0666
+          },
+          {
+            "tool": "shardmill Python, full packed blocks, ffd",
+            "work": "bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries",
+            "median_ms": 357.355,
+            "bins": 1026,
+            "utilization_pct": 96.0666
+          },
+          {
+            "tool": "shardmill Python, full packed blocks, bfd",
+            "work": "bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries",
+            "median_ms": 346.63,
+            "bins": 1026,
+            "utilization_pct": 96.0666
+          },
+          {
+            "tool": "shardmill pack_lengths (Rust core via ctypes), obfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 1.49,
+            "bins": 1026,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (Rust core via ctypes), bfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 1.429,
+            "bins": 1026,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (Rust core via ctypes), ffd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 1.333,
+            "bins": 1026,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (pure Python), obfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 32.307,
+            "bins": 1026,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (pure Python), bfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 32.328,
+            "bins": 1026,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (pure Python), ffd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 81.006,
+            "bins": 1026,
+            "valid": true
+          },
+          {
+            "tool": "shardmill Rust core only (native call), obfd",
+            "work": "bin assignment from integer lengths; writes one bin id per item, no Python grouping",
+            "median_ms": 0.528,
+            "bins": 1026
+          },
+          {
+            "tool": "shardmill Rust core only (native call), bfd",
+            "work": "bin assignment from integer lengths; writes one bin id per item, no Python grouping",
+            "median_ms": 0.502,
+            "bins": 1026
+          },
+          {
+            "tool": "shardmill Rust core only (native call), ffd",
+            "work": "bin assignment from integer lengths; writes one bin id per item, no Python grouping",
+            "median_ms": 0.494,
+            "bins": 1026
+          },
+          {
+            "tool": "SeqPacker 0.1.3 (Rust/PyO3), obfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 0.841,
+            "seqpacker_internal_time_ms": 0.667,
+            "bins": 1026
+          },
+          {
+            "tool": "SeqPacker 0.1.3 (Rust/PyO3), ffd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 0.691,
+            "seqpacker_internal_time_ms": 0.545,
+            "bins": 1026
+          },
+          {
+            "tool": "SeqPacker 0.1.3 (Rust/PyO3), bfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 0.815,
+            "seqpacker_internal_time_ms": 0.684,
+            "bins": 1026
+          },
+          {
+            "tool": "shardmill-rs CLI end-to-end, obfd",
+            "work": "process start + JSONL read + tokenize + full packed-block stats",
+            "median_ms": 211.965,
+            "bins": 1026,
+            "utilization_pct": 96.0666
+          },
+          {
+            "tool": "shardmill-rs CLI end-to-end, ffd",
+            "work": "process start + JSONL read + tokenize + full packed-block stats",
+            "median_ms": 212.874,
+            "bins": 1026,
+            "utilization_pct": 96.0666
+          }
+        ]
+      },
+      "gpt2_bpe": {
+        "sequences": 5850,
+        "tokens": 2293000,
+        "min_len": 21,
+        "median_len": 375.0,
+        "max_len": 2048,
+        "longer_than_seq_len": 4,
+        "length_only_items_after_split": 5854,
+        "rows": [
+          {
+            "tool": "shardmill Python, full packed blocks, obfd",
+            "work": "bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries",
+            "median_ms": 192.002,
+            "bins": 1165,
+            "utilization_pct": 96.1055
+          },
+          {
+            "tool": "shardmill Python, full packed blocks, ffd",
+            "work": "bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries",
+            "median_ms": 373.311,
+            "bins": 1165,
+            "utilization_pct": 96.1055
+          },
+          {
+            "tool": "shardmill Python, full packed blocks, bfd",
+            "work": "bin assignment + tokens, doc_ids, cu_seqlens, loss_mask, boundaries",
+            "median_ms": 382.877,
+            "bins": 1165,
+            "utilization_pct": 96.1055
+          },
+          {
+            "tool": "shardmill pack_lengths (Rust core via ctypes), obfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 1.524,
+            "bins": 1165,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (Rust core via ctypes), bfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 1.472,
+            "bins": 1165,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (Rust core via ctypes), ffd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 1.466,
+            "bins": 1165,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (pure Python), obfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 31.57,
+            "bins": 1165,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (pure Python), bfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 31.584,
+            "bins": 1165,
+            "valid": true
+          },
+          {
+            "tool": "shardmill pack_lengths (pure Python), ffd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 93.671,
+            "bins": 1165,
+            "valid": true
+          },
+          {
+            "tool": "shardmill Rust core only (native call), obfd",
+            "work": "bin assignment from integer lengths; writes one bin id per item, no Python grouping",
+            "median_ms": 0.558,
+            "bins": 1165
+          },
+          {
+            "tool": "shardmill Rust core only (native call), bfd",
+            "work": "bin assignment from integer lengths; writes one bin id per item, no Python grouping",
+            "median_ms": 0.52,
+            "bins": 1165
+          },
+          {
+            "tool": "shardmill Rust core only (native call), ffd",
+            "work": "bin assignment from integer lengths; writes one bin id per item, no Python grouping",
+            "median_ms": 0.518,
+            "bins": 1165
+          },
+          {
+            "tool": "SeqPacker 0.1.3 (Rust/PyO3), obfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 0.868,
+            "seqpacker_internal_time_ms": 0.679,
+            "bins": 1165
+          },
+          {
+            "tool": "SeqPacker 0.1.3 (Rust/PyO3), ffd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 0.718,
+            "seqpacker_internal_time_ms": 0.572,
+            "bins": 1165
+          },
+          {
+            "tool": "SeqPacker 0.1.3 (Rust/PyO3), bfd",
+            "work": "bin assignment from integer lengths only",
+            "median_ms": 0.877,
+            "seqpacker_internal_time_ms": 0.727,
+            "bins": 1165
+          },
+          {
+            "tool": "shardmill-rs CLI end-to-end, obfd",
+            "work": "process start + JSONL read + tokenize + full packed-block stats",
+            "median_ms": 2859.8,
+            "bins": 1165,
+            "utilization_pct": 96.1055
+          },
+          {
+            "tool": "shardmill-rs CLI end-to-end, ffd",
+            "work": "process start + JSONL read + tokenize + full packed-block stats",
+            "median_ms": 2797.464,
+            "bins": 1165,
+            "utilization_pct": 96.1055
+          }
+        ]
+      }
+    }
+  },
+  "curation": [
+    {
+      "tool": "shardmill Python, default preset",
+      "median_ms": 1668.6,
+      "docs_per_sec": 3505.9,
+      "kept": 5650
+    },
+    {
+      "tool": "shardmill Python, gopher preset",
+      "median_ms": 2667.9,
+      "docs_per_sec": 2192.7,
+      "kept": 5626
+    },
+    {
+      "tool": "shardmill-rs CLI end-to-end, default preset",
+      "median_ms": 685.42,
+      "docs_per_sec": 8534.9,
+      "kept": 5650
+    },
+    {
+      "tool": "datatrove 0.10.1 GopherQualityFilter",
+      "median_ms": 19504.13,
+      "docs_per_sec": 299.9,
+      "kept": 4332,
+      "drop_reasons": {
+        "gopher_below_alpha_threshold": 1302,
+        "gopher_enough_stop_words": 5,
+        "gopher_short_doc": 200,
+        "gopher_too_many_ellipsis": 1,
+        "gopher_too_many_end_ellipsis": 10
+      },
+      "agreement_with_shardmill_gopher": 0.7747
+    }
+  ],
+  "dedup": [
+    {
+      "tool": "shardmill Python, exact + MinHash LSH near dedup",
+      "median_ms": 27256.41,
+      "docs_per_sec": 214.6,
+      "kept": 5024,
+      "exact_duplicates": 592,
+      "near_duplicates": 234,
+      "removed_total": 826,
+      "removed_by_label": {
+        "exact_dup": 197,
+        "near_dup": 103,
+        "noise": 197,
+        "original": 329
+      },
+      "removed_verified_duplicate_of_kept_representative": 826,
+      "removed_not_verified": 0,
+      "injected_duplicates": 650,
+      "injected_duplicates_resolved": 629
+    },
+    {
+      "tool": "shardmill-rs CLI end-to-end, exact + MinHash LSH near dedup",
+      "median_ms": 877.13,
+      "docs_per_sec": 6669.4,
+      "kept": 5024,
+      "exact_duplicates": 592,
+      "near_duplicates": 234
+    },
+    {
+      "tool": "Dolma 1.0.8 CLI, exact document bloom dedupe (tags only)",
+      "median_ms": 5251.15,
+      "docs_per_sec": 1114.0,
+      "tagged_duplicates": 597,
+      "tagged_by_label": {
+        "exact_dup": 195,
+        "noise": 197,
+        "original": 205
+      },
+      "documents_with_attributes": 5850
+    },
+    {
+      "tool": "datatrove 0.10.1 exact dedup (3 local stages, disk)",
+      "median_ms": 502.38,
+      "docs_per_sec": 11644.6,
+      "kept": 5253,
+      "removed": 597
+    }
+  ],
+  "nemo_curator": {
+    "version": "1.4.0",
+    "cpu_filtering": {
+      "tool": "NeMo Curator CPU pipeline (Xenna/Ray): JSONL read + WordCountFilter(min_words=50) + JSONL write",
+      "median_wall_ms_including_process_start_and_ray_startup": 9484.47,
+      "kept": 5650
+    },
+    "exact_dedup": "not run: ModuleNotFoundError: No module named 'cudf'"
+  }
+}

@@ -99,7 +99,7 @@ impl<'a> ThriftReader<'a> {
             1 => Ok(TValue::Bool(true)),
             2 => Ok(TValue::Bool(false)),
             3 => Ok(TValue::Int(self.byte()? as i8 as i64)),
-            4 | 5 | 6 => Ok(TValue::Int(self.zigzag()?)),
+            4..=6 => Ok(TValue::Int(self.zigzag()?)),
             7 => {
                 let end = self.pos + 8;
                 let s = self.buf.get(self.pos..end).ok_or("parquet: truncated double")?;
@@ -269,7 +269,7 @@ fn decode_rle_hybrid(buf: &[u8], bit_width: u8, max_values: usize) -> Result<(Ve
             let packed = buf.get(pos..pos + nbytes).ok_or("parquet: truncated bit-packed run")?;
             pos += nbytes;
             if bit_width == 0 {
-                out.extend(std::iter::repeat(0u32).take(count));
+                out.extend(std::iter::repeat_n(0u32, count));
                 continue;
             }
             let mut bitpos = 0usize;

@@ -22,7 +22,9 @@ def test_pretokenize_handles_contractions_numbers_and_unicode() -> None:
     assert pieces[0] == "We"
     assert pieces[1] == "'re"
     assert " 42" in pieces
-    assert "\n\n" in pieces
+    # GPT-2 pre-tokenization emits each newline as its own piece.
+    assert pieces.count("\n") == 2
+    assert "\n\n" not in pieces
 
 
 def test_builtin_bpe_roundtrip_and_special_tokens() -> None:
