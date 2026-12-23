@@ -35,6 +35,17 @@ Preparing training data is often where small teams lose the most time and comput
   watchdog that skips loss/gradient spikes and backs off and recovers the
   learning-rate scale.
 
+
+## What's New in v0.2.0
+
+- **Real BPE tokenizers with Python/Rust ID parity:** Built-in deterministic byte-level BPE (\`BPETokenizer.builtin()\`), Hugging Face \`tokenizer.json\` loader, GPT-2 \`vocab.json\` + \`merges.txt\` loader, and from-scratch BPE trainer. Python and Rust produce identical token IDs.
+- **Bounded-memory streaming, multi-core parallelism & resumable checkpoints:** \`run_streaming_pipeline\` / \`shardmill stream\` processes corpora larger than memory in deterministic chunks across CPU workers (identical shard SHA-256s regardless of worker count) with atomic JSON checkpoints for clean resume.
+- **Expanded input formats:** \`.jsonl\`, \`.txt\`, \`.gz\` (\`.jsonl.gz\`, \`.txt.gz\`, \`.warc.gz\`), Common Crawl WARC/WET (\`.warc\`, \`.wet\`), and Parquet (\`.parquet\` via optional \`pip install 'shardmill[parquet]'\`).
+- **Stronger curation & data prep:** Zero-dependency language detection, Gopher/C4/strict quality presets, cross-document paragraph deduplication, semantic deduplication (zero-dep hashed projections or custom \`embed_fn\`), n-gram benchmark decontamination (\`decontaminate_documents\`), and deterministic temperature-scaled dataset mixing (\`mix_datasets\`).
+- **7 packing strategies + multithreaded packing:** \`bfd\`, \`obfd\` (O(N log L) segment-tree BFD), \`ffd\`, \`greedy\`, \`bf\`, \`wf\`, and \`spfhp\` (Shortest-Pack-First Histogram Packing) with strict document-boundary isolation.
+- **Trainer adapters:** PyTorch (\`ShardmillMapDataset\`, \`ShardmillIterableDataset\`, \`shardmill_collate_fn\`), Hugging Face TRL (\`to_trl_dataset\`, \`DataCollatorForShardmill\`), and Axolotl (\`export_axolotl_dataset\`).
+- **Full Rust parity & 4th SCRAWL policy gate:** Bit-exact FLUX 2.1.0 binary shard reading/writing and training-loop helpers in Rust (verified Python ↔ Rust cross-language interop), plus \`scrawl/admission_v2_gate.scrawl\` (184/184 exhaustive 3-way Python/Rust/SCRAWL parity).
+
 ## Quickstart
 
 ### Python

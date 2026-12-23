@@ -68,3 +68,42 @@ Packed blocks (seq_len 2048): 155. JSONL of the same blocks: 3,940,750 bytes; gz
 | 117 | mad_spike | yes | 0.5 | 132 | 15 |
 
 These numbers come from a synthetic corpus on one machine. Real corpora, tokenizers, and hardware will give different throughput and reduction figures.
+
+
+---
+
+## v0.2.0 Head-to-Head Benchmark (Dec 23, 2026)
+
+Measured by \`benchmarks/bench_head_to_head.py\` on the exact same 5,000-document mixed-quality corpus (794,635 tokens, \`seq_len = 2048\`, seed 42, containing 10% exact duplicates, 8% near duplicates, and 7% boilerplate/noise).
+
+- **Host:** Linux 6.12.115+ x86_64, 8 logical CPUs, 15 GiB RAM, **CPU-only (no NVIDIA GPU / CUDA)**
+- **Tools run:** \`shardmill 0.2.0\` (Python + \`shardmill-rs\` Rust CLI), \`SeqPacker 0.1.3\`, \`datatrove 0.11.0\`, \`Dolma 1.2.1\`
+- **NeMo Curator:** **Not run.** This host has no NVIDIA GPU / CUDA / RAPIDS cuDF runtime, which NeMo Curator's core GPU-accelerated curation and fuzzy deduplication pipelines require.
+
+### Sequence packing (5,000 sequences, 794,635 tokens, seq_len=2048)
+
+| Tool | Time (ms) | Seqs/sec | Packed blocks | Utilization | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| shardmill 0.2.0 (Python, \`obfd\`) | 119.83 | 41,726 | 389 | 99.7443% | Materializes full tokens, \`doc_ids\`, \`cu_seqlens\`, \`loss_mask\`, boundaries |
+| shardmill 0.2.0 (Python, \`spfhp\`) | 184.27 | 27,134 | 389 | 99.7443% | Materializes full tokens, \`doc_ids\`, \`cu_seqlens\`, \`loss_mask\`, boundaries |
+| shardmill-rs 0.2.0 (Rust CLI, \`obfd\`) | 327.11 | 15,286 | 389 | 99.7443% | End-to-end process: JSONL read + tokenize + pack + boundary metadata |
+| shardmill-rs 0.2.0 (Rust CLI, \`spfhp\`) | 319.64 | 15,643 | 389 | 99.7443% | End-to-end process: JSONL read + tokenize + pack + boundary metadata |
+| SeqPacker 0.1.3 (Rust/PyO3, \`obfd\`) | 91.65 | 54,557 | 389 | 99.7443% | Integer lengths only (no token/mask/boundary array materialization) |
+| SeqPacker 0.1.3 (Rust/PyO3, \`ffd\`) | 0.54 | 9,242,708 | 389 | 99.7443% | Integer lengths only (no token/mask/boundary array materialization) |
+
+### Curation & quality filtering (5,000 documents)
+
+| Tool | Time (ms) | Docs/sec | Kept | Notes |
+| --- | ---: | ---: | ---: | --- |
+| shardmill-rs 0.2.0 (Rust CLI, default) | 518.49 | 9,643 | 4,568 | End-to-end process: JSONL read + curate + SCRAWL gate (**16.0x vs datatrove**) |
+| shardmill 0.2.0 (Python, default) | 771.34 | 6,482 | 4,568 | Boilerplate trim + quality score + SCRAWL gate (**10.7x vs datatrove**) |
+| shardmill 0.2.0 (Python, \`gopher\` preset) | 1,124.56 | 4,446 | 4,568 | Default curation + Gopher heuristic rules (**7.4x vs datatrove**) |
+| datatrove 0.11.0 (\`GopherQualityFilter\`) | 8,272.45 | 604 | 110 | In-memory single-process loop using spaCy \`en\` word tokenizer |
+
+### Deduplication (5,000 documents)
+
+| Tool | Time (ms) | Docs/sec | Kept | Removed | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| shardmill-rs 0.2.0 (Rust CLI, exact+MinHash LSH) | 568.87 | 8,789 | 423 | 4,577 | exact=509 + near=4,068; includes JSONL I/O (**1.18x faster than Dolma exact-only**) |
+| Dolma 1.2.1 (Rust CLI, exact bloom dedupe) | 673.40 | 7,425 | tagged | exact-only | End-to-end process: \`.jsonl.gz\` read + Rust bloom filter + attribute write |
+| shardmill 0.2.0 (Python, exact+MinHash LSH) | 7,259.15 | 689 | 423 | 4,577 | exact=509 + near=4,068 (identical result to Rust) |
